@@ -8,10 +8,13 @@ import * as ChildProcess from "effect/process/ChildProcess";
 import * as ChildProcessSpawner from "effect/process/ChildProcessSpawner";
 import * as Schema from "effect/Schema";
 import * as Stream from "effect/Stream";
-import * as Electron from "electron";
 
 import * as DesktopEnvironment from "../../app/DesktopEnvironment.ts";
-import { windowFocused, writeClipboardFile } from "../../electron/ElectronClipboard.ts";
+import {
+  clipboardHoldsFile,
+  windowFocused,
+  writeClipboardFile,
+} from "../../electron/ElectronClipboard.ts";
 import * as ElectronWindow from "../../electron/ElectronWindow.ts";
 import * as IpcChannels from "../channels.ts";
 import { makeIpcMethod } from "../DesktopIpc.ts";
@@ -184,9 +187,7 @@ export const copyFile = makeIpcMethod({
  */
 export const removeStaleCopies = Effect.gen(function* () {
   yield* windowFocused;
-  const holdsFiles = yield* Effect.promise(() =>
-    Electron.clipboard.has("text/uri-list").catch(() => true),
-  );
+  const holdsFiles = yield* clipboardHoldsFile.pipe(Effect.orElseSucceed(() => true));
   // Listed before the check, so a copy that starts meanwhile is not in the list.
   const copies = yield* listCopies;
   if (!holdsFiles && latestCopy === null) yield* removeCopies(copies);
