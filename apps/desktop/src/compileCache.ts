@@ -3,6 +3,10 @@ import * as NodeOS from "node:os";
 import * as NodePath from "node:path";
 import { enableRuntimeCompileCache } from "../../../scripts/lib/compile-cache.ts";
 import { enablePreparedServerCache } from "../../../scripts/lib/server-compile-cache.ts";
+import { installAsarBigIntStats } from "./asarBigIntStats.ts";
+
+// First code in both the main and backend processes, before Effect captures fs.stat.
+installAsarBigIntStats();
 
 // Linux /tmp is shared; macOS and Windows temp dirs are per user.
 // AppImage mounts change paths each launch, so Node's path-keyed cache would miss and accumulate copies.
