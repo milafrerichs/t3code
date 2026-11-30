@@ -1,8 +1,10 @@
 # Builds an unsigned Intel DMG that runs on macOS 12 (Monterey). Electron 44
 # dropped macOS 12, so this branch pins Electron 43 and scripts/mac-after-pack.ts
-# keeps the bundled natives within Electron's own minimum. Manual only:
+# keeps the bundled natives within Electron's own minimum. Dispatching needs this file
+# on the fork's default branch; otherwise push a monterey-* tag to build that commit:
 #
 #   gh workflow run desktop-macos-monterey.yml --ref <branch>
+#   git tag monterey-<date> && git push origin monterey-<date>
 #   gh run watch && gh run download --name desktop-mac-x64-monterey
 #
 # The DMG is not signed or notarized. After copying the app to /Applications,
@@ -10,6 +12,8 @@
 name: Desktop macOS x64 (Monterey)
 
 on:
+  push:
+    tags: ["monterey-*"]
   workflow_dispatch:
     inputs:
       runner:
@@ -23,7 +27,7 @@ permissions:
 jobs:
   build:
     name: Build macOS x64 DMG
-    runs-on: ${{ inputs.runner }}
+    runs-on: ${{ inputs.runner || 'macos-15-intel' }}
     timeout-minutes: 120
     steps:
       - name: Checkout
