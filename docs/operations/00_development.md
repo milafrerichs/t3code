@@ -117,7 +117,9 @@ Build an Intel DMG with the manual [Desktop macOS x64 (Monterey)](../../.github/
 workflow, or on any Mac with `vp run dist:desktop:dmg:x64`. The artifact is unsigned, so after
 copying it to `/Applications` run `xattr -dr com.apple.quarantine "/Applications/T3 Code (Beta).app"`
 once. Provider CLIs are separate installs with their own floors: Claude Code's and OpenCode's native
-builds need macOS 13, while the Codex CLI and the bundled Cursor SDK helpers run on 12.
+builds need macOS 13, while the Codex CLI and the bundled Cursor SDK helpers run on 12. The artifact build
+leaves out the Apple Speech helper (it targets macOS 26 and needs Xcode 26), so on-device dictation
+is unavailable in this build.
 
 ### Windows installer prerequisites
 
