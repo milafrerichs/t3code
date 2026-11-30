@@ -464,6 +464,7 @@ const makeFaviconWebContents = (options?: {
   const loadURL = vi.fn(async (url: string) => {
     currentUrl = url;
   });
+  const setZoomFactor = vi.fn<(factor: number) => void>();
   const off = vi.fn();
   const debuggerOff = vi.fn();
   const webContents = {
@@ -475,7 +476,7 @@ const makeFaviconWebContents = (options?: {
     isLoadingMainFrame: () => loading,
     isDevToolsOpened: () => false,
     getZoomFactor: () => 1,
-    setZoomFactor: vi.fn(),
+    setZoomFactor,
     setAudioMuted: vi.fn(),
     isCurrentlyAudible: () => false,
     reload,
@@ -510,6 +511,7 @@ const makeFaviconWebContents = (options?: {
     loadURL,
     off,
     reload,
+    setZoomFactor,
     setDestroyed: (value: boolean) => {
       destroyed = value;
     },
@@ -1567,6 +1569,27 @@ describe("PreviewManager", () => {
         yield* flushMicrotasks();
 
         expect(states.some((state) => state.favicon !== undefined)).toBe(false);
+      }),
+    ),
+  );
+
+  effectIt.effect("restores the tab's zoom after a cross-document navigation", () =>
+    withManager((manager) =>
+      Effect.gen(function* () {
+        const changes = makeChangeSignal();
+        const preview = makeFaviconWebContents({ changes });
+        fromId.mockReturnValue(preview.webContents);
+        const setZoomFactor = preview.setZoomFactor;
+        yield* manager.subscribeStateChanges(() => Effect.sync(changes.notify));
+        yield* manager.createTab("tab_zoom_navigation");
+        yield* manager.registerWebview("tab_zoom_navigation", 42);
+        yield* manager.setZoomFactor("tab_zoom_navigation", 1.5);
+        setZoomFactor.mockClear();
+
+        preview.listeners.get("did-navigate")?.();
+        yield* changes.until(() => setZoomFactor.mock.calls.length > 0);
+
+        expect(setZoomFactor).toHaveBeenCalledWith(1.5);
       }),
     ),
   );

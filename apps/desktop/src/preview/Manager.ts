@@ -1257,7 +1257,9 @@ const makeNativeOperations = Effect.fn("PreviewManager.makeOperations")(function
       if (Option.isSome(next)) yield* emitIfCurrent(tabId, next.value);
     });
     const sync = () => runFork(syncState(true));
-    const syncNavigation = () => runFork(syncState(false, true));
+    // Electron 43 has no zoomMode "isolated", so each cross-document commit resets the guest to app zoom.
+    const syncNavigation = () =>
+      runFork(Effect.andThen(assertTabZoom(tabId), syncState(false, true)));
     const syncInPageNavigation = () => runFork(syncState(false));
     const restoreRecordingCursor = () =>
       runFork(
