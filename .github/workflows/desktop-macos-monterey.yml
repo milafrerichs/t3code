@@ -4,7 +4,7 @@
 # on the fork's default branch; otherwise push a monterey-* tag to build that commit:
 #
 #   gh workflow run desktop-macos-monterey.yml --ref <branch>
-#   git tag monterey-<date> && git push origin monterey-<date>
+#   git tag monterey-v<release>-<date> && git push origin monterey-v<release>-<date>
 #   gh run watch && gh run download --name desktop-mac-x64-monterey
 #
 # The DMG is not signed or notarized. After copying the app to /Applications,
@@ -58,7 +58,13 @@ jobs:
 
       - name: Build desktop artifact
         shell: bash
-        run: vp run dist:desktop:artifact --platform mac --target dmg --arch x64 --verbose
+        # Upstream stamps release versions at build time; a monterey-v0.1.14-* tag stamps 0.1.14.
+        run: |
+          args=(--platform mac --target dmg --arch x64 --verbose)
+          if [[ "$GITHUB_REF_NAME" =~ ^monterey-v([0-9]+\.[0-9]+\.[0-9]+)(-|$) ]]; then
+            args+=(--build-version "${BASH_REMATCH[1]}")
+          fi
+          vp run dist:desktop:artifact "${args[@]}"
 
       # An Electron bump past 43 would silently raise this to 13.0 again.
       - name: Check the packaged minimum macOS
