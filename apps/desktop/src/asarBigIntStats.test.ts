@@ -1,4 +1,4 @@
-// @effect-diagnostics nodeBuiltinImport:off
+// oxlint-disable effecttsgo/node-builtin-import -- Compares against real fs stats.
 import * as NodeFS from "node:fs";
 import { describe, expect, it } from "vite-plus/test";
 

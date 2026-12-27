@@ -1,4 +1,4 @@
-// @effect-diagnostics nodeBuiltinImport:off
+// oxlint-disable effecttsgo/node-builtin-import -- Patches the real fs module before Effect loads.
 import type * as NodeFS from "node:fs";
 import * as NodeModule from "node:module";
 
