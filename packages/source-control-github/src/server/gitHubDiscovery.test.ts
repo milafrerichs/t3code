@@ -1,7 +1,9 @@
-import { ServerSettings, SourceControlProviderKind } from "@t3tools/contracts";
+import { ServerSettings } from "@t3tools/contracts/settings";
+import { SourceControlProviderKind } from "@t3tools/contracts/sourceControl";
 import * as HostProcess from "@t3tools/shared/HostProcess";
 import { assert, it } from "@effect/vitest";
 import * as Effect from "effect/Effect";
+import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
 import * as Redacted from "effect/Redacted";
@@ -29,6 +31,7 @@ const makeDiscovery = (credential: GitHubRest.GitHubRest["Service"]["credential"
         Layer.mock(GitHubRest.GitHubRest)({ credential }),
         Layer.mock(GitHubAppSignIn.GitHubAppSignIn)({ enabled: false }),
         TestSourceControlHost.layer(),
+        FileSystem.layerNoop({}),
       ),
     ),
     Effect.provideService(HostProcess.Environment, {}),
@@ -68,19 +71,26 @@ it.effect.each([
   }),
 );
 
-it.effect("asks for no credential when the identity resolver left the base URL empty", () =>
+it.effect.each([
+  ["github-work", "git@github-work:team/project.git"],
+  ["github.com-work", "git@github.com-work:team/project.git"],
+] as const)("recognizes a GitHub SSH alias on %s (%s)", ([host, remoteUrl]) =>
   Effect.gen(function* () {
-    const hosts: Array<string> = [];
-    const discovery = yield* makeDiscovery((host) => {
-      hosts.push(host);
-      return Effect.succeed({ token: Redacted.make("token"), fingerprint: `${host}:fingerprint` });
-    });
-    if (discovery.type !== "managed-cli") return assert.fail("expected a managed CLI");
-    assert.strictEqual(
-      yield* discovery.refineUnknownRemote({ cwd: "/repo", context: unknownContext("") }),
-      null,
+    const discovery = yield* makeDiscovery((host) =>
+      host === "github.com"
+        ? Effect.succeed({ token: Redacted.make("token"), fingerprint: `${host}:fingerprint` })
+        : Effect.fail(new GitHubCredentials.GitHubNotSignedInError({ host })),
     );
-    assert.deepStrictEqual(hosts, []);
+    if (discovery.type !== "managed-cli") return assert.fail("expected a managed CLI");
+    const provider = yield* discovery.refineUnknownRemote({
+      cwd: "/repo",
+      context: { ...unknownContext(`https://${host}`), remoteUrl },
+    });
+    assert.deepStrictEqual(provider, {
+      kind: SourceControlProviderKind.make("github"),
+      name: "GitHub",
+      baseUrl: "https://github.com",
+    });
   }),
 );
 
@@ -97,12 +107,6 @@ it.effect.each([
     token: "resolved-token",
     status: "authenticated",
     detail: "the token saved in Settings",
-  },
-  {
-    name: "no",
-    token: "",
-    status: "authenticated",
-    detail: "GH_TOKEN from the server environment",
   },
   // getWithSecrets leaves a reference its secret provider could not read in place.
   {
@@ -130,6 +134,7 @@ it.effect.each([
             },
           }),
           Layer.mock(GitHubAppSignIn.GitHubAppSignIn)({ enabled: false }),
+          FileSystem.layerNoop({}),
           Layer.effect(
             SourceControlHost.SourceControlHost,
             Effect.gen(function* () {

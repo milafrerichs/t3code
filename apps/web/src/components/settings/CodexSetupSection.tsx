@@ -1,38 +1,43 @@
+import { thrownErrorMessage } from "@t3tools/client-runtime/errors";
+
 import { useAtomValue } from "@effect/atom-react";
-import { AuthProvidersManageScope, ProviderDriverKind } from "@t3tools/contracts";
-import { readPreparedConnection, useEnvironmentScope } from "../../state/session";
+import * as Option from "effect/Option";
+import { AuthProvidersManageScope } from "@t3tools/contracts/auth";
+import type { EnvironmentId } from "@t3tools/contracts/baseSchemas";
+import type { ProviderInstanceId } from "@t3tools/contracts/providerInstance";
+import type {
+  ChatGptHandoffInput,
+  ChatGptTransferredProfile,
+} from "@t3tools/contracts/providerSetup";
+import type { ServerProvider } from "@t3tools/contracts/server";
+import { useEnvironmentScope, usePreparedConnection } from "../../state/session";
 import {
   isAtomCommandInterrupted,
   squashAtomCommandFailure,
   type AtomCommandResult,
 } from "@t3tools/client-runtime/state/runtime";
-import type {
-  ChatGptHandoffInput,
-  ChatGptTransferredProfile,
-  EnvironmentId,
-  ProviderInstanceId,
-  ServerProvider,
-} from "@t3tools/contracts";
+import {
+  isProviderInstallActive,
+  managedCodexStatus,
+  managedCodexUpdateAvailable,
+} from "@t3tools/client-runtime/provider-install";
+import {
+  CHATGPT_METHOD,
+  chatGptSignInHint,
+  chatGptSignOutWarning,
+  OTHER_CHATGPT_ACCOUNT_METHOD,
+  savedChatGptAccounts,
+} from "@t3tools/client-runtime/chatgpt-accounts";
+import { isProviderSignInActive, providerNames } from "@t3tools/client-runtime/provider-sign-in";
+import { providerVersionState } from "@t3tools/client-runtime/provider-update";
 import { codexAuthHandoffUrl } from "@t3tools/shared/codexAuthHandoff";
 import { providerAuthReturnUrl } from "@t3tools/shared/providerAuthReturnUrl";
-import { isLoopbackHost } from "@t3tools/shared/preview";
-import { CheckIcon, ChevronRightIcon, ExternalLinkIcon } from "lucide-react";
-import {
-  Children,
-  useEffect,
-  useEffectEvent,
-  useId,
-  useRef,
-  useState,
-  type ReactNode,
-} from "react";
+import { ChevronRightIcon, ExternalLinkIcon } from "lucide-react";
+import { useEffect, useEffectEvent, useId, useRef, useState } from "react";
+import { T, useGT, useMessages } from "gt-react";
 
+import { useFinishedToast } from "../../hooks/useFinishedToast";
 import { ensureLocalApi } from "../../localApi";
-import { managedInstanceLocks, useManagedPolicy } from "../../state/managedPolicy";
-import { ManagedControl } from "../ManagedPolicy";
-import { useEnvironmentHttpBaseUrl } from "../../state/environments";
-import { environmentPresentations } from "../../state/presentation";
-import { primaryEnvironmentIdAtom } from "../../state/primaryEnvironment";
 import { useEnvironmentQuery } from "../../state/query";
 import { serverEnvironment } from "../../state/server";
 import { useAtomCommand } from "../../state/use-atom-command";
@@ -43,50 +48,40 @@ import { ChatGptConnectionButton } from "./ChatGptConnectionButton";
 import { ChatGptUsageButton } from "./ChatGptUsageButton";
 import { ChatGptAccountPicker } from "./ChatGptAccountPicker";
 import { Input } from "../ui/input";
-import { OpenAI } from "../Icons";
-import { RedactedSensitiveText } from "./RedactedSensitiveText";
+import { Spinner } from "../ui/spinner";
+import { toastManager } from "../ui/toast";
+import {
+  AccountEmail,
+  CopySignInLinkButton,
+  ProviderAccountMenu,
+  SignInStatus,
+  useSignInPlace,
+} from "./ProviderAuthenticationSection";
+import { DownloadProgress } from "./ProviderSetupSection";
 import { SettingsRow } from "./settingsLayout";
 import { AddCodexAccountDialog } from "./AddCodexAccountDialog";
-import { getOnboardingProviderState } from "../../onboarding/providerReadiness.logic";
-import { getProviderSummary } from "./providerStatus";
+import {
+  isLocalConnection,
+  prefersClientCallback,
+  readChatGptSignInRouting,
+} from "./providerSignInRouting";
 import {
   settleAuthorizationPage,
   settleHandoffAuthorizationPage,
   settleProviderInstall,
 } from "./CodexSetupSection.logic";
+import { useFormattingLocale } from "~/i18n/I18nProvider";
 
 const noop = () => undefined;
 
-const isLoopbackUrl = (url: string | null) => url !== null && isLoopbackHost(new URL(url).hostname);
-
-// A loopback server can receive the provider's callback itself, unless the
-// desktop shell offers to catch it on the client.
-const prefersClientCallback = (local: boolean) => !local || window.desktopBridge !== undefined;
-
-/**
- * How a sign-in started now reaches the provider. Read at use time, because a
- * sign-in can start minutes after the click that asked for it (once an install
- * finishes), and the primary environment may have connected in between.
- */
-function readSignInRouting(environmentId: EnvironmentId) {
-  const local = isLoopbackUrl(readPreparedConnection(environmentId)?.httpBaseUrl ?? null);
-  const clientCallback = prefersClientCallback(local);
-  const primaryEnvironmentId = appAtomRegistry.get(primaryEnvironmentIdAtom);
-  const primaryAuthEnvironmentId =
-    !local &&
-    primaryEnvironmentId !== null &&
-    appAtomRegistry.get(environmentPresentations.presentationAtom(primaryEnvironmentId))?.connection
-      .phase === "connected" &&
-    isLoopbackUrl(readPreparedConnection(primaryEnvironmentId)?.httpBaseUrl ?? null) &&
-    (window.desktopBridge !== undefined || isLoopbackHost(window.location.hostname))
-      ? primaryEnvironmentId
-      : null;
-  return {
-    clientCallback,
-    remoteWeb: clientCallback && !window.desktopBridge,
-    primaryAuthEnvironmentId,
-  };
-}
+type CodexAction =
+  | "signIn"
+  | "import"
+  | "callback"
+  | "cancel"
+  | "update"
+  | "removeMethod"
+  | "signOut";
 
 interface CodexSetupSectionProps {
   readonly environmentId: EnvironmentId;
@@ -95,124 +90,26 @@ interface CodexSetupSectionProps {
   readonly mode: "managed" | "existing";
   readonly enabled: boolean;
   readonly readOnly?: boolean;
-  // Onboarding's "Use existing CLI" opens a terminal, which this session may not be allowed.
-  readonly existingCliDisabled?: boolean;
-  readonly presentation?: "settings" | "onboarding";
   readonly onModeChange: (mode: "managed" | "existing") => void;
   readonly autoStart?: boolean;
-  readonly displayName?: string | undefined;
   readonly onAutoStartConsumed?: () => void;
   readonly onSignInCancelled?: (() => void) | undefined;
 }
 
 export function CodexSetupSection(props: CodexSetupSectionProps) {
-  const [requested, setRequested] = useState(false);
-  // A policy that owns Codex's launch settings also rules out ChatGPT's own runtime.
-  const codexLocks = managedInstanceLocks(
-    useManagedPolicy(props.environmentId),
-    ProviderDriverKind.make("codex"),
-  );
-  const chatGptDenial = codexLocks?.configKeys.has("setupMode") ? codexLocks.reason : undefined;
-  const existingState = getOnboardingProviderState(props.provider);
-  const existingReady = props.enabled && existingState === "ready";
-  const existingAuthenticated = props.provider?.auth.status === "authenticated";
-  const existingChecking = existingState === "checking";
-  const existingSummary = getProviderSummary(props.provider);
+  const gt = useGT();
   const content =
-    props.mode === "existing" && props.presentation === "onboarding" ? (
-      <CodexWelcomeCard
-        title={props.displayName || props.provider?.displayName || "Codex"}
-        description={
-          existingReady ? (
-            props.provider?.auth.email?.trim() ? (
-              <>
-                Signed in as{" "}
-                <RedactedSensitiveText
-                  value={props.provider.auth.email.trim()}
-                  ariaLabel="Toggle account email visibility"
-                  revealTooltip="Click to reveal email"
-                  hideTooltip="Click to hide email"
-                  className="break-all"
-                />
-                .
-              </>
-            ) : (
-              "Connected with your Codex CLI."
-            )
-          ) : existingChecking ? (
-            "Checking your Codex CLI..."
-          ) : props.provider?.installed ? (
-            existingSummary.headline
-          ) : (
-            "Code with your ChatGPT subscription."
-          )
-        }
-        control={
-          existingReady ? (
-            <span className="inline-flex items-center gap-1.5 text-xs font-medium text-success-foreground">
-              <CheckIcon className="size-3.5" />
-              Ready
-            </span>
-          ) : existingChecking ? (
-            <span className="text-xs text-muted-foreground">Checking...</span>
-          ) : existingAuthenticated ? (
-            <span className="text-xs text-muted-foreground">{existingSummary.headline}</span>
-          ) : (
-            <ManagedControl reason={chatGptDenial}>
-              <ChatGptConnectionButton
-                size="sm"
-                disabled={props.readOnly}
-                onClick={() => {
-                  setRequested(true);
-                  props.onModeChange("managed");
-                }}
-              >
-                Continue with ChatGPT
-              </ChatGptConnectionButton>
-            </ManagedControl>
-          )
-        }
-        secondaryControl={
-          !existingAuthenticated && !existingReady && !existingChecking ? (
-            <Button
-              size="sm"
-              variant="ghost-muted"
-              disabled={props.existingCliDisabled}
-              onClick={() => props.onModeChange("existing")}
-            >
-              Use existing CLI
-            </Button>
-          ) : null
-        }
+    props.mode === "existing" ? null : !props.provider?.setup?.canAuthenticate ? (
+      <SettingsRow
+        title={gt`ChatGPT account`}
+        description={<SignInStatus busy>{gt`Preparing sign-in…`}</SignInStatus>}
       />
-    ) : props.mode === "existing" ? null : !props.provider?.setup?.canAuthenticate ? (
-      props.presentation === "onboarding" ? (
-        <CodexWelcomeCard
-          title={props.displayName || props.provider?.displayName || "Codex"}
-          description={<CodexSignInDescription />}
-          control={
-            <Button size="sm" variant="outline" className="min-w-44" disabled>
-              Open sign-in page
-            </Button>
-          }
-          secondaryControl={
-            <Button size="sm" variant="ghost-muted" disabled>
-              Cancel
-            </Button>
-          }
-        />
-      ) : (
-        <SettingsRow title="ChatGPT account" description="Preparing sign-in." />
-      )
     ) : (
       <ManagedCodexSetup
         key={`${props.environmentId}:${props.instanceId}`}
         {...props}
-        autoStart={requested || props.autoStart === true}
-        onAutoStartConsumed={() => {
-          setRequested(false);
-          props.onAutoStartConsumed?.();
-        }}
+        autoStart={props.autoStart === true}
+        onAutoStartConsumed={() => props.onAutoStartConsumed?.()}
       />
     );
   return content;
@@ -265,37 +162,43 @@ function ManagedCodexSetup({
   autoStart,
   onAutoStartConsumed,
   allowExistingCli = true,
-  existingCliDisabled,
-  presentation,
-  displayName,
   onSignInCancelled,
 }: CodexSetupSectionProps & {
   readonly autoStart: boolean;
   readonly onAutoStartConsumed: () => void;
   readonly allowExistingCli?: boolean;
 }) {
+  const resolveMessage = useMessages();
+  const gt = useGT();
+  const megabytes = new Intl.NumberFormat(useFormattingLocale(), {
+    minimumFractionDigits: 1,
+    maximumFractionDigits: 1,
+  });
   const target = { environmentId, input: { instanceId } };
-  const authQuery = useEnvironmentQuery(serverEnvironment.providerAuthState(target));
-  const installQuery = useEnvironmentQuery(serverEnvironment.providerInstallState(target));
+  const authQuery = useEnvironmentQuery(serverEnvironment.providerAuthState(target), useMessages());
+  const installQuery = useEnvironmentQuery(
+    serverEnvironment.providerInstallState(target),
+    useMessages(),
+  );
   const [handoff, setHandoff] = useState<{
     environmentId: EnvironmentId;
     input: ChatGptHandoffInput;
   } | null>(null);
   const handoffQuery = useEnvironmentQuery(
     handoff ? serverEnvironment.chatGptHandoffState(handoff) : null,
+    useMessages(),
   );
   const auth = handoffQuery.data?.phase === "auth" ? handoffQuery.data.state : authQuery.data;
   const [accountPickerOpen, setAccountPickerOpen] = useState(false);
-  const [requestedMethodId, setRequestedMethodId] = useState("chatgpt");
-  const reconnectEmail = auth?.methods?.find((method) => method.id === "chatgpt")?.accountEmail;
-  const requestedAccountEmail = auth?.methods?.find(
-    (method) => method.id === requestedMethodId,
+  const [requestedMethodId, setRequestedMethodId] = useState(CHATGPT_METHOD);
+  const reconnectEmail = auth?.methods?.find(
+    (method) => method.id === CHATGPT_METHOD,
   )?.accountEmail;
-  const hasSavedAccount = auth?.methods?.some((method) => method.id.startsWith("chatgpt-profile:"));
+  const signInHint = chatGptSignInHint(auth, requestedMethodId);
+  const hasSavedAccount = savedChatGptAccounts(auth?.methods).length > 0;
   const url = auth?.interaction?.type === "browser" ? auth.interaction.url : auth?.authorizationUrl;
   const installation = installQuery.data;
-  const httpBaseUrl = useEnvironmentHttpBaseUrl(environmentId);
-  const local = isLoopbackUrl(httpBaseUrl);
+  const local = isLocalConnection(Option.getOrNull(usePreparedConnection(environmentId)));
   const options = { reportFailure: false, reportDefect: false };
   const startAuth = useAtomCommand(serverEnvironment.startProviderAuth, options);
   const refreshProviders = useAtomCommand(serverEnvironment.refreshProviders, options);
@@ -321,7 +224,7 @@ function ManagedCodexSetup({
   const [callbackHelpOpen, setCallbackHelpOpen] = useState(false);
   const [callbackDraft, setCallbackDraft] = useState({ flowId: "", value: "" });
   const callbackUrl = callbackDraft.flowId === auth?.flowId ? callbackDraft.value : "";
-  const [pending, setPending] = useState(false);
+  const [pending, setPending] = useState<CodexAction | null>(null);
   const [awaitingProvider, setAwaitingProvider] = useState<"sign-in" | "handoff" | null>(null);
   const pendingRef = useRef(false);
   const [error, setError] = useState<string | null>(null);
@@ -342,11 +245,11 @@ function ManagedCodexSetup({
   const [autoStartHandled, setAutoStartHandled] = useState(false);
   const installed = installation?.installedVersion != null;
   const authenticated = provider?.auth.status === "authenticated";
-  const updateAvailable =
-    installed &&
-    installation?.source !== "local" &&
-    installation?.version != null &&
-    installation.version !== installation.installedVersion;
+  const updateAvailable = managedCodexUpdateAvailable(installation);
+  // The page's header offers this update when it can run it.
+  const offersUpdate =
+    updateAvailable &&
+    providerVersionState(provider, { enabled, dispatching: false }, resolveMessage).run === null;
   const finishingSignIn =
     awaitingProvider !== null &&
     !authenticated &&
@@ -375,22 +278,38 @@ function ManagedCodexSetup({
     auth?.phase === "starting" ||
     auth?.phase === "waiting" ||
     auth?.phase === "verifying";
-  const installActive =
-    installation?.phase === "downloading" ||
-    installation?.phase === "extracting" ||
-    installation?.phase === "verifying";
-  const authActive = startingAutomatically || authInProgress || (pending && !installActive);
-  const unavailable =
-    readOnly || !enabled || pending || authQuery.error !== null || installQuery.error !== null;
-  const busy = pending || authInProgress || installActive;
+  const installActive = isProviderInstallActive(installation);
+  const authActive =
+    startingAutomatically || authInProgress || (pending === "signIn" && !installActive);
+  const queryFailed = authQuery.error !== null || installQuery.error !== null;
+  const unavailable = readOnly || !enabled || pending !== null || queryFailed;
+  const busy = pending !== null || authInProgress || installActive;
+  const { name } = provider === undefined ? { name: gt`Codex` } : providerNames(provider);
+  const signedInTitle = gt`Signed in to ${{ provider: name }}`;
+  // A handed-off sign-in finishes in `transferProfile` instead.
+  useFinishedToast(
+    {
+      running: isProviderSignInActive(authQuery.data),
+      succeeded: authQuery.data?.phase === "succeeded",
+    },
+    signedInTitle,
+  );
+  useFinishedToast(
+    {
+      running: installActive && authenticated,
+      succeeded: installation?.phase === "succeeded",
+    },
+    gt`Updated Codex`,
+  );
 
   const run = async <A, E>(
+    action: CodexAction,
     request: () => Promise<AtomCommandResult<A, E>>,
     onSuccess?: (value: A) => void,
   ) => {
     if (pendingRef.current) return false;
     pendingRef.current = true;
-    setPending(true);
+    setPending(action);
     setError(null);
     let succeeded = false;
     try {
@@ -398,17 +317,21 @@ function ManagedCodexSetup({
       if (result._tag === "Failure") {
         if (!isAtomCommandInterrupted(result)) {
           const failure = squashAtomCommandFailure(result);
-          setError(failure instanceof Error ? failure.message : "Codex setup failed. Try again.");
+          setError(
+            failure instanceof Error
+              ? (thrownErrorMessage(failure, resolveMessage) ?? failure.message)
+              : gt`Codex setup failed. Try again.`,
+          );
         }
       } else {
         succeeded = true;
         onSuccess?.(result.value);
       }
     } catch {
-      setError("Codex setup failed. Try again.");
+      setError(gt`Codex setup failed. Try again.`);
     }
     pendingRef.current = false;
-    setPending(false);
+    setPending(null);
     return succeeded;
   };
 
@@ -417,12 +340,13 @@ function ManagedCodexSetup({
   const importedAttempt = useRef<string | null>(null);
   const [transferFailed, setTransferFailed] = useState(false);
   const transferProfile = async (profile: ChatGptTransferredProfile) => {
-    const succeeded = await run(() =>
+    const succeeded = await run("import", () =>
       importProfile({ environmentId, input: { instanceId, profile } }),
     );
     if (succeeded) {
       setAwaitingProvider("handoff");
       setHandoff(null);
+      toastManager.add({ type: "success", title: signedInTitle });
     }
     setTransferFailed(!succeeded);
   };
@@ -445,8 +369,8 @@ function ManagedCodexSetup({
   ) {
     setError(
       handoffQuery.data?.phase === "auth"
-        ? (handoffQuery.data.state.message ?? "ChatGPT sign-in could not finish. Try again.")
-        : "ChatGPT sign-in on the primary environment was interrupted. Try again.",
+        ? (handoffQuery.data.state.message ?? gt`ChatGPT sign-in could not finish. Try again.`)
+        : gt`ChatGPT sign-in on the primary environment was interrupted. Try again.`,
     );
     setHandoff(null);
   }
@@ -456,7 +380,9 @@ function ManagedCodexSetup({
       setHandoff(null);
       return Promise.resolve();
     }
-    return run(() => cancelAuth({ environmentId, input: { instanceId, flowId: auth!.flowId! } }));
+    return run("cancel", () =>
+      cancelAuth({ environmentId, input: { instanceId, flowId: auth!.flowId! } }),
+    );
   };
 
   const receivingCallback = useRef<string | null>(null);
@@ -476,16 +402,14 @@ function ManagedCodexSetup({
         const callbackUrl = await receive(authorizationUrl);
         if (receivingCallback.current !== authorizationUrl) return;
         receivingCallback.current = null;
-        await run(() =>
+        await run("callback", () =>
           completeAuth({ environmentId, input: { instanceId, flowId, callbackUrl } }),
         );
       } else {
         await ensureLocalApi().shell.openExternal(authorizationUrl);
       }
     } catch {
-      setError(
-        "Could not finish sign-in on this computer. Try again or paste the redirect URL below.",
-      );
+      setError(gt`Could not finish sign-in on this computer. Try again.`);
     }
   };
 
@@ -498,10 +422,11 @@ function ManagedCodexSetup({
     if (returnUrl.pathname === "/settings/providers")
       returnUrl.searchParams.set("instanceId", instanceId);
     const { clientCallback, remoteWeb, primaryAuthEnvironmentId } =
-      readSignInRouting(environmentId);
+      readChatGptSignInRouting(environmentId);
     if (primaryAuthEnvironmentId) {
       const attemptId = `${handoffId}:${++handoffSequence.current}`;
       await run(
+        "signIn",
         () => reconnectProfile({ environmentId, input: { instanceId, methodId } }),
         (profile) => {
           const nextHandoff = {
@@ -528,6 +453,7 @@ function ManagedCodexSetup({
       return;
     }
     await run(
+      "signIn",
       () =>
         startAuth({
           environmentId,
@@ -560,7 +486,7 @@ function ManagedCodexSetup({
     );
   };
 
-  const setup = async (methodId = "chatgpt") => {
+  const setup = async (methodId = CHATGPT_METHOD) => {
     if (unavailable || busy) return;
     const signal = beginOperation();
     if (installed && !updateAvailable) {
@@ -568,6 +494,7 @@ function ManagedCodexSetup({
       return;
     }
     await run(
+      "signIn",
       () => startInstall({ environmentId, input: { instanceId } }),
       (started) => {
         void waitForQuerySettled({
@@ -611,43 +538,77 @@ function ManagedCodexSetup({
     };
   }, [clientCallback, url]);
 
-  const runtimeDescription =
-    installation?.phase === "downloading"
-      ? `Downloading ${(installation.downloadedBytes / 1_000_000).toFixed(1)}${installation.totalBytes === null ? "" : ` of ${(installation.totalBytes / 1_000_000).toFixed(1)}`} MB.`
-      : installation?.phase === "extracting"
-        ? "Installing Codex."
-        : installation?.phase === "verifying"
-          ? "Checking Codex."
-          : installed
-            ? `${installation?.source === "local" ? "Using your installed Codex" : "Managed by T3 Code"}${installation?.installedVersion ? ` · v${installation.installedVersion}` : ""}.`
-            : (installation?.message ?? "T3 Code downloads and manages Codex for you.");
-  const accountDescription = finishingSignIn ? (
-    "Finishing sign-in..."
+  const chooseAccount = () => {
+    if (hasSavedAccount) setAccountPickerOpen(true);
+    else void setup(authenticated ? OTHER_CHATGPT_ACCOUNT_METHOD : CHATGPT_METHOD);
+  };
+
+  const signOut = async () => {
+    const confirmed = await ensureLocalApi().dialogs.confirm(
+      gt`Sign out of ${{ provider: name }}? This stops running threads that share this sign-in. Thread history is kept.`,
+    );
+    if (confirmed && (await run("signOut", () => logoutAuth(target)))) {
+      toastManager.add({ type: "success", title: gt`Signed out of ${{ provider: name }}` });
+    }
+  };
+
+  const removeMethod = async (methodId: string) => {
+    const connection = auth?.methods?.find((method) => method.id === methodId)?.name;
+    if (connection === undefined) return;
+    const confirmed = await ensureLocalApi().dialogs.confirm(
+      gt`Remove the connection to ${{ connection }}? You can sign in with that account again.`,
+      { variant: "destructive" },
+    );
+    if (confirmed) {
+      await run("removeMethod", () =>
+        removeAuthMethod({ environmentId, input: { instanceId, methodId } }),
+      );
+    }
+  };
+
+  const signInPageUrl = authActive && !finishingSignIn && auth?.phase === "waiting" ? url : null;
+  const handedOffProfile =
+    handoffQuery.data?.phase === "finished" ? handoffQuery.data.profile : null;
+  const email = provider?.auth.email?.trim();
+  const signInPlace = useSignInPlace(environmentId);
+  const accountDescription = authActive ? (
+    <SignInStatus busy={!transferFailed}>
+      {finishingSignIn || handedOffProfile !== null
+        ? gt`Finishing sign-in…`
+        : signInHint !== null
+          ? resolveMessage(signInHint)
+          : signInPageUrl
+            ? gt`Waiting for you to finish in your browser…`
+            : (auth?.message ?? gt`Starting sign-in…`)}
+    </SignInStatus>
   ) : installActive ? (
-    runtimeDescription
-  ) : authActive || auth?.phase === "failed" || auth?.phase === "cancelled" ? (
-    auth?.phase === "waiting" && requestedAccountEmail ? (
-      `Continue as ${requestedAccountEmail} on OpenAI.`
-    ) : (
-      (auth?.message ?? "Finish signing in in your browser.")
-    )
+    <SignInStatus busy>
+      <span className="tabular-nums">
+        {managedCodexStatus(installation, megabytes, resolveMessage)}
+      </span>
+    </SignInStatus>
   ) : authenticated ? (
-    provider?.auth.email?.trim() ? (
-      <>
-        Signed in as{" "}
-        <RedactedSensitiveText
-          value={provider.auth.email.trim()}
-          ariaLabel="Toggle account email visibility"
-          revealTooltip="Click to reveal email"
-          hideTooltip="Click to hide email"
-        />
-        .
-      </>
+    email ? (
+      <span className="flex min-w-0 items-baseline gap-1 whitespace-nowrap">
+        <T>
+          Signed in as <AccountEmail email={email} />
+        </T>
+      </span>
     ) : (
-      "Signed in with ChatGPT."
+      gt`Signed in with ChatGPT.`
     )
+  ) : !enabled ? (
+    gt`Turn on ${{ provider: name }} to sign in.`
+  ) : reconnectEmail ? (
+    <span className="flex min-w-0 items-baseline gap-1 whitespace-nowrap">
+      <T>
+        Previously signed in as <AccountEmail email={reconnectEmail} />
+      </T>
+    </span>
+  ) : signInPlace !== null ? (
+    gt`Sign in to use it on ${{ environment: signInPlace }}.`
   ) : (
-    (reconnectEmail ?? "Use your ChatGPT subscription.")
+    gt`Use your ChatGPT subscription.`
   );
 
   const handoffUrl =
@@ -663,49 +624,20 @@ function ManagedCodexSetup({
           import.meta.env.DEV,
         )
       : null;
-  const waitingControl = (
-    <Button
-      size="sm"
-      variant={remoteWeb ? "default" : "outline"}
-      className={presentation === "onboarding" ? "min-w-44" : undefined}
-      disabled={
-        handoffQuery.data?.phase === "finished"
-          ? pending || !transferFailed
-          : !url || auth?.phase !== "waiting"
-      }
-      onClick={() => {
-        if (handoffQuery.data?.phase === "finished")
-          void transferProfile(handoffQuery.data.profile);
-        else if (url) void openPage(url, auth?.flowId ?? null, clientCallback);
-      }}
-    >
-      {finishingSignIn
-        ? "Finishing sign-in..."
-        : handoffQuery.data?.phase === "finished"
-          ? transferFailed
-            ? "Retry connection"
-            : "Finishing sign-in..."
-          : auth?.phase === "waiting"
-            ? remoteWeb
-              ? "Open ChatGPT sign-in"
-              : "Open sign-in page"
-            : presentation === "onboarding"
-              ? "Open sign-in page"
-              : "Signing in..."}
-    </Button>
-  );
   const callbackCompletion =
     !handoff && auth?.phase === "waiting" && url ? (
-      <div className="flex w-full flex-col gap-3 text-xs leading-relaxed text-muted-foreground">
-        <p>If sign-in doesn't return to T3 Code, paste the URL from the final localhost page.</p>
+      <div className="flex w-full flex-col items-start gap-3 text-xs leading-relaxed text-muted-foreground">
+        <p>
+          <T>If sign-in doesn't return to T3 Code, paste the URL from the final localhost page.</T>
+        </p>
         <form
-          className="flex flex-col gap-2 sm:flex-row sm:items-center"
+          className="flex w-full flex-col gap-2 sm:flex-row sm:items-center"
           onSubmit={(event) => {
             event.preventDefault();
             if (!auth.flowId || !callbackUrl.trim()) return;
             const value = callbackUrl.trim();
             const submittedFlowId = auth.flowId;
-            void run(() =>
+            void run("callback", () =>
               completeAuth({
                 environmentId,
                 input: { instanceId, flowId: submittedFlowId, callbackUrl: value },
@@ -717,65 +649,55 @@ function ManagedCodexSetup({
         >
           <div className="min-w-0 flex-1">
             <Input
-              aria-label="ChatGPT sign-in redirect URL"
+              size="sm"
+              aria-label={gt`ChatGPT sign-in redirect URL`}
               type="password"
               autoComplete="off"
-              placeholder="Paste the URL from the sign-in tab"
+              placeholder={gt`Paste the URL from the sign-in tab`}
               value={callbackUrl}
               maxLength={16_384}
-              disabled={pending || readOnly}
+              disabled={pending !== null || readOnly}
               onChange={(event) =>
                 setCallbackDraft({ flowId: auth.flowId ?? "", value: event.target.value })
               }
             />
           </div>
           <Button
+            size="sm"
             variant="outline"
             type="submit"
-            disabled={pending || readOnly || !callbackUrl.trim()}
+            disabled={pending !== null || readOnly || !callbackUrl.trim()}
           >
-            Connect
+            {pending === "callback" ? <Spinner aria-hidden /> : null}
+            <T>Connect</T>
           </Button>
         </form>
-        {!remoteWeb ? (
-          <div>
-            <Button
-              size="xs"
-              variant="ghost-muted"
-              onClick={() => void ensureLocalApi().shell.openExternal(url)}
-            >
-              Try sign-in in your browser
-              <ExternalLinkIcon className="size-3.5" />
-            </Button>
-          </div>
-        ) : null}
         {handoffUrl ? (
-          <details>
-            <summary className="cursor-pointer">Other ways to connect</summary>
-            <Button className="mt-2" size="sm" variant="outline" render={<a href={handoffUrl} />}>
-              Use T3 desktop for automatic return
-            </Button>
-          </details>
+          <Button size="sm" variant="outline" render={<a href={handoffUrl} />}>
+            <T>Use T3 desktop for automatic return</T>
+          </Button>
         ) : null}
-      </div>
-    ) : null;
-  const callbackHelpContent =
-    callbackCompletion && callbackHelpOpen ? (
-      <div id={callbackHelpId} className="w-full border-t border-border/50 pt-3">
-        {callbackCompletion}
       </div>
     ) : null;
   const callbackFallback = needsManualCallback ? (
     callbackCompletion
   ) : callbackCompletion ? (
-    <div className="space-y-3 text-xs leading-relaxed text-muted-foreground">
-      <CodexSignInDescription
-        label="Having trouble signing in?"
-        expanded={callbackHelpOpen}
-        controls={callbackHelpId}
-        onToggle={() => setCallbackHelpOpen((open) => !open)}
-      />
-      {callbackHelpContent}
+    <div className="flex flex-col items-start gap-2">
+      <Button
+        size="xs"
+        variant="ghost-muted"
+        aria-expanded={callbackHelpOpen}
+        aria-controls={callbackHelpId}
+        onClick={() => setCallbackHelpOpen((open) => !open)}
+      >
+        <T>Having trouble signing in?</T>
+        <ChevronRightIcon className={callbackHelpOpen ? "rotate-90" : undefined} />
+      </Button>
+      {callbackHelpOpen ? (
+        <div id={callbackHelpId} className="w-full">
+          {callbackCompletion}
+        </div>
+      ) : null}
     </div>
   ) : null;
 
@@ -787,218 +709,172 @@ function ManagedCodexSetup({
       disabled={unavailable || busy}
       canRemove={canRemoveAuthMethod}
       error={error}
-      onRemove={(methodId) => {
-        void run(() => removeAuthMethod({ environmentId, input: { instanceId, methodId } }));
-      }}
+      signedIn={authenticated}
+      removing={pending === "removeMethod"}
+      onRemove={(methodId) => void removeMethod(methodId)}
       onSelect={(methodId) => {
         setAccountPickerOpen(false);
         void setup(
           auth?.methods?.some((method) => method.id === methodId)
             ? methodId
-            : "chatgpt-change-account",
+            : OTHER_CHATGPT_ACCOUNT_METHOD,
         );
       }}
     />
   );
 
-  const logoutWarning =
-    auth?.phase === "idle" && auth.message?.startsWith("Signed out locally.") ? auth.message : null;
+  const logoutWarning = chatGptSignOutWarning(auth);
 
-  if (presentation === "onboarding") {
-    const setupError =
-      logoutWarning ??
-      error ??
-      (authQuery.error || installQuery.error
-        ? "Could not read setup status. Reconnect and try again."
-        : installation?.phase === "failed"
-          ? installation.message
+  const problem =
+    error ??
+    (installation?.phase === "failed"
+      ? installation.message
+      : queryFailed
+        ? gt`Could not read Codex setup status. Reconnect and try again.`
+        : !authActive && auth?.phase === "failed"
+          ? auth.message
           : null);
-    return (
-      <>
-        {accountPicker}
-        <CodexWelcomeCard
-          title={displayName || provider?.displayName || "Codex"}
-          description={
-            installActive ? (
-              runtimeDescription
-            ) : authenticated ? (
-              provider?.auth.email?.trim() ? (
-                <>
-                  Signed in as{" "}
-                  <RedactedSensitiveText
-                    value={provider.auth.email.trim()}
-                    ariaLabel="Toggle account email visibility"
-                    revealTooltip="Click to reveal email"
-                    hideTooltip="Click to hide email"
-                    className="break-all"
-                  />
-                  .
-                </>
-              ) : (
-                "Connected to ChatGPT."
-              )
-            ) : callbackCompletion && !needsManualCallback ? (
-              <CodexSignInDescription
-                expanded={callbackHelpOpen}
-                controls={callbackHelpId}
-                onToggle={() => setCallbackHelpOpen((open) => !open)}
-              />
-            ) : startingAutomatically ||
-              waitingForAuthState ||
-              auth?.phase === "starting" ||
-              auth?.phase === "waiting" ||
-              (pending && !installActive) ? (
-              <CodexSignInDescription />
-            ) : authActive || auth?.phase === "failed" || auth?.phase === "cancelled" ? (
-              accountDescription
-            ) : (
-              "Code with your ChatGPT subscription."
-            )
-          }
-          control={
-            authenticated && !busy ? (
-              <span className="inline-flex items-center gap-1.5 text-xs font-medium text-success-foreground">
-                <CheckIcon className="size-3.5" />
-                Ready
-              </span>
-            ) : authActive ? (
-              waitingControl
-            ) : (
-              <ChatGptConnectionButton
-                size="sm"
-                disabled={
-                  unavailable ||
-                  busy ||
-                  (!installed ? !provider?.setup?.canInstall : !provider?.setup?.canAuthenticate)
-                }
-                onClick={() => {
-                  if (hasSavedAccount) setAccountPickerOpen(true);
-                  else void setup();
-                }}
-              >
-                {installActive || pending
-                  ? "Setting up..."
-                  : hasSavedAccount
-                    ? "Reconnect account"
-                    : "Continue with ChatGPT"}
-              </ChatGptConnectionButton>
-            )
-          }
-          secondaryControl={
-            (authActive && !finishingSignIn) || installActive ? (
-              <Button
-                size="sm"
-                variant="ghost-muted"
-                disabled={pending || readOnly}
-                onClick={() => {
-                  abortOperation();
-                  if (handoff || (authActive && auth?.flowId)) void cancelSignIn();
-                  else if (installation?.operationId)
-                    void run(() =>
-                      cancelInstall({
-                        environmentId,
-                        input: { instanceId, operationId: installation.operationId! },
-                      }),
-                    );
-                }}
-              >
-                Cancel
-              </Button>
-            ) : !authActive && !authenticated && hasSavedAccount ? (
-              <Button
-                size="sm"
-                variant="ghost-muted"
-                disabled={unavailable || busy}
-                onClick={() => void setup("chatgpt-change-account")}
-              >
-                Use a different account
-              </Button>
-            ) : !authActive && !authenticated && allowExistingCli ? (
-              <Button
-                size="sm"
-                variant="ghost-muted"
-                disabled={readOnly || busy || existingCliDisabled}
-                onClick={() => onModeChange("existing")}
-              >
-                Use existing CLI
-              </Button>
-            ) : null
-          }
-        >
-          {needsManualCallback ? callbackFallback : callbackHelpContent}
-          {setupError ? (
-            <p role="alert" className="text-xs text-destructive">
-              {setupError}
-            </p>
-          ) : null}
-        </CodexWelcomeCard>
-      </>
-    );
-  }
+  const installNote =
+    !authActive && !authenticated && enabled && !installed && installation?.phase === "idle"
+      ? managedCodexStatus(installation, megabytes, resolveMessage)
+      : null;
+  const downloadPercent =
+    installation?.phase === "downloading" && installation.totalBytes
+      ? Math.min(100, (installation.downloadedBytes / installation.totalBytes) * 100)
+      : null;
+  const refreshing = authQuery.isPending || installQuery.isPending;
 
   return (
-    <section aria-label="Codex setup" className="divide-y divide-border/50">
-      {accountPicker}
+    <>
       <SettingsRow
-        title="ChatGPT account"
+        title={gt`ChatGPT account`}
         description={accountDescription}
+        status={
+          downloadPercent !== null || installNote || logoutWarning || problem ? (
+            <div className="space-y-1">
+              {downloadPercent !== null ? (
+                <DownloadProgress
+                  label={gt`${{ name: "Codex" }} download`}
+                  percent={downloadPercent}
+                />
+              ) : null}
+              {installNote ? <p>{installNote}</p> : null}
+              {logoutWarning ? <p role="alert">{logoutWarning}</p> : null}
+              {problem ? (
+                <p role="alert" className="text-destructive [overflow-wrap:anywhere]">
+                  {problem}
+                </p>
+              ) : null}
+            </div>
+          ) : undefined
+        }
         control={
-          <div className="flex max-w-88 flex-wrap items-center justify-end gap-2">
+          <div className="flex flex-wrap items-center gap-2 @min-[32rem]/settings-row:justify-end">
+            {queryFailed ? (
+              <Button
+                size="sm"
+                variant="outline"
+                disabled={refreshing}
+                onClick={() => {
+                  authQuery.refresh();
+                  installQuery.refresh();
+                }}
+              >
+                {refreshing ? <Spinner aria-hidden /> : null}
+                <T>Retry</T>
+              </Button>
+            ) : null}
             {authActive ? (
               <>
-                {waitingControl}
-                {!finishingSignIn && (
+                {signInPageUrl ? (
+                  <>
+                    <Button
+                      size="sm"
+                      onClick={() =>
+                        void openPage(signInPageUrl, auth?.flowId ?? null, clientCallback)
+                      }
+                    >
+                      <T>Open sign-in page</T>
+                      <ExternalLinkIcon />
+                    </Button>
+                    <CopySignInLinkButton
+                      url={signInPageUrl}
+                      onError={() => setError(gt`Could not copy the sign-in link.`)}
+                    />
+                  </>
+                ) : handedOffProfile !== null && transferFailed ? (
+                  <Button
+                    size="sm"
+                    disabled={pending !== null}
+                    onClick={() => void transferProfile(handedOffProfile)}
+                  >
+                    {pending === "import" ? <Spinner aria-hidden /> : null}
+                    <T>Retry connection</T>
+                  </Button>
+                ) : null}
+                {!finishingSignIn && (handoff || auth?.flowId) ? (
                   <Button
                     size="sm"
                     variant="ghost"
-                    disabled={pending || readOnly}
+                    aria-label={gt`Cancel sign-in`}
+                    disabled={pending !== null || readOnly}
                     onClick={() => {
-                      if (!handoff && !auth?.flowId) return;
                       abortOperation();
                       void cancelSignIn();
                       onSignInCancelled?.();
                     }}
                   >
-                    Cancel
+                    {pending === "cancel" ? <Spinner aria-hidden /> : null}
+                    <T>Cancel</T>
                   </Button>
-                )}
+                ) : null}
               </>
             ) : installActive ? (
-              <Button
-                size="sm"
-                variant="ghost"
-                disabled={pending || readOnly}
-                onClick={() => {
-                  if (!installation?.operationId) return;
-                  abortOperation();
-                  void run(() =>
-                    cancelInstall({
-                      environmentId,
-                      input: { instanceId, operationId: installation.operationId! },
-                    }),
-                  );
-                }}
-              >
-                Cancel
-              </Button>
-            ) : authenticated ? (
-              <>
-                <Button
-                  size="sm"
-                  variant="outline"
-                  disabled={unavailable || busy}
-                  onClick={() => setAccountPickerOpen(true)}
-                >
-                  Change account
-                </Button>
+              installation?.operationId ? (
                 <Button
                   size="sm"
                   variant="ghost"
-                  disabled={unavailable || busy}
-                  onClick={() => void run(() => logoutAuth(target))}
+                  aria-label={gt`Cancel installation`}
+                  disabled={pending !== null || readOnly}
+                  onClick={() => {
+                    abortOperation();
+                    void run("cancel", () =>
+                      cancelInstall({
+                        environmentId,
+                        input: { instanceId, operationId: installation.operationId! },
+                      }),
+                    );
+                  }}
                 >
-                  Disconnect
+                  {pending === "cancel" ? <Spinner aria-hidden /> : null}
+                  <T>Cancel</T>
                 </Button>
+              ) : null
+            ) : queryFailed ? null : authenticated ? (
+              <>
+                {offersUpdate ? (
+                  <Button
+                    size="sm"
+                    variant="outline"
+                    disabled={unavailable || busy}
+                    onClick={() =>
+                      void run("update", () =>
+                        startInstall({ environmentId, input: { instanceId } }),
+                      )
+                    }
+                  >
+                    {pending === "update" ? <Spinner aria-hidden /> : null}
+                    <T>Update Codex</T>
+                  </Button>
+                ) : null}
+                <ProviderAccountMenu
+                  switchLabel={enabled ? gt`Switch account` : null}
+                  pending={pending === "signOut"}
+                  disabled={unavailable || busy}
+                  signOutDisabled={readOnly === true || busy}
+                  onSwitch={chooseAccount}
+                  onSignOut={() => void signOut()}
+                />
               </>
             ) : (
               <>
@@ -1009,27 +885,10 @@ function ManagedCodexSetup({
                     busy ||
                     (!installed ? !provider?.setup?.canInstall : !provider?.setup?.canAuthenticate)
                   }
-                  onClick={() => {
-                    if (hasSavedAccount) setAccountPickerOpen(true);
-                    else void setup();
-                  }}
+                  onClick={chooseAccount}
                 >
-                  {pending
-                    ? "Setting up..."
-                    : hasSavedAccount
-                      ? "Reconnect account"
-                      : "Continue with ChatGPT"}
+                  {hasSavedAccount ? gt`Reconnect account` : gt`Continue with ChatGPT`}
                 </ChatGptConnectionButton>
-                {hasSavedAccount ? (
-                  <Button
-                    size="sm"
-                    variant="ghost"
-                    disabled={unavailable || busy}
-                    onClick={() => void setup("chatgpt-change-account")}
-                  >
-                    Use a different account
-                  </Button>
-                ) : null}
                 {allowExistingCli ? (
                   <Button
                     size="sm"
@@ -1037,34 +896,25 @@ function ManagedCodexSetup({
                     disabled={readOnly || busy}
                     onClick={() => onModeChange("existing")}
                   >
-                    Use existing CLI
+                    <T>Use existing CLI</T>
                   </Button>
                 ) : null}
               </>
             )}
           </div>
         }
-      />
+      >
+        {callbackFallback ? <div className="py-2">{callbackFallback}</div> : null}
+      </SettingsRow>
+      {accountPicker}
       {authenticated ? (
-        <div className="flex justify-end px-3 py-1 sm:px-4">
-          <ChatGptUsageButton />
-        </div>
+        <SettingsRow
+          title={gt`ChatGPT usage`}
+          description={gt`Your limits and credits, on ChatGPT's site.`}
+          control={<ChatGptUsageButton variant="outline" />}
+        />
       ) : null}
-      {logoutWarning ? (
-        <p role="alert" className="px-3 py-2 text-xs text-muted-foreground sm:px-4">
-          {logoutWarning}
-        </p>
-      ) : null}
-      {callbackFallback ? <div className="px-3 py-3 sm:px-4">{callbackFallback}</div> : null}
-      {error || authQuery.error || installQuery.error || installation?.phase === "failed" ? (
-        <p role="alert" className="px-3 py-2 text-xs text-destructive sm:px-4">
-          {error ??
-            (installation?.phase === "failed"
-              ? installation.message
-              : "Could not read Codex setup status. Reconnect and try again.")}
-        </p>
-      ) : null}
-    </section>
+    </>
   );
 }
 
@@ -1077,127 +927,66 @@ export function CodexManagedRuntimeFields({
   readonly instanceId: ProviderInstanceId;
   readonly provider: ServerProvider | undefined;
 }) {
+  const gt = useGT();
   const installation = useEnvironmentQuery(
     serverEnvironment.providerInstallState({
       environmentId,
       input: { instanceId },
     }),
+    useMessages(),
   );
-  const executablePath = installation.data?.executablePath ?? "";
+  const paths = provider?.runtimePaths;
   return (
     <>
-      <SettingsRow
-        title="Binary path"
-        description="Selected by T3 Code."
-        control={
-          <div className="w-full sm:w-80">
-            <Input
-              aria-label="Codex binary path"
-              value={executablePath}
-              title={executablePath}
-              placeholder={installation.error ? "Could not read runtime path" : "Not installed"}
-              disabled
-            />
-          </div>
-        }
+      <ManagedPathRow
+        title={gt`Command`}
+        description={gt`The copy of Codex that T3 Code installed.`}
+        path={installation.data?.executablePath}
+        missing={installation.error ? gt`Could not read runtime path` : gt`Not installed`}
       />
-      <SettingsRow
-        title="CODEX_HOME path"
-        description="Shared Codex config, sessions, and state."
-        control={
-          <div className="w-full sm:w-80">
-            <Input
-              aria-label="Codex home path"
-              value={provider?.runtimePaths?.homePath ?? ""}
-              title={provider?.runtimePaths?.homePath}
-              placeholder="Unavailable"
-              disabled
-            />
-          </div>
-        }
+      <ManagedPathRow
+        title={gt`Config folder`}
+        description={gt`Where Codex keeps its settings and sessions.`}
+        path={paths?.homePath}
+        missing={gt({ context: "path cannot be read" })`Unavailable`}
       />
-      <SettingsRow
-        title="Shadow home path"
-        description={
-          provider?.runtimePaths?.shadowHomePath
-            ? "Account-specific home sharing the Codex state above."
-            : "This instance uses the shared Codex home directly."
-        }
-        control={
-          <div className="w-full sm:w-80">
-            <Input
-              aria-label="Codex shadow home path"
-              value={provider?.runtimePaths?.shadowHomePath ?? ""}
-              title={provider?.runtimePaths?.shadowHomePath ?? undefined}
-              placeholder={provider?.runtimePaths ? "Not used" : "Unavailable"}
-              disabled
-            />
-          </div>
-        }
-      />
+      {paths?.shadowHomePath ? (
+        <ManagedPathRow
+          title={gt`Account folder`}
+          description={gt`Holds this account's sign-in. Everything else is shared with the config folder.`}
+          path={paths.shadowHomePath}
+          missing={null}
+        />
+      ) : null}
     </>
   );
 }
 
-function CodexSignInDescription({
-  label = "Complete sign-in in your browser.",
-  expanded = false,
-  controls,
-  onToggle,
-}: {
-  readonly label?: string;
-  readonly expanded?: boolean;
-  readonly controls?: string;
-  readonly onToggle?: () => void;
-}) {
-  if (!onToggle) return <div className="leading-relaxed">{label}</div>;
-  return (
-    <button
-      type="button"
-      className="inline-flex items-center gap-1.5 rounded-sm text-left leading-relaxed outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring"
-      aria-label="Having trouble signing in?"
-      aria-expanded={expanded}
-      aria-controls={controls}
-      onClick={onToggle}
-    >
-      {label}
-      <ChevronRightIcon aria-hidden className={`size-3 shrink-0 ${expanded ? "rotate-90" : ""}`} />
-    </button>
-  );
-}
-
-function CodexWelcomeCard({
+/** A path T3 Code picks, shown to be read and copied, not edited. */
+function ManagedPathRow({
   title,
   description,
-  control,
-  secondaryControl,
-  children,
+  path,
+  missing,
 }: {
   readonly title: string;
-  readonly description: ReactNode;
-  readonly control?: ReactNode;
-  readonly secondaryControl?: ReactNode;
-  readonly children?: ReactNode;
+  readonly description: string;
+  readonly path: string | null | undefined;
+  readonly missing: string | null;
 }) {
-  const footer = Children.toArray(children);
   return (
-    <div className="rounded-lg border border-border bg-background px-4 py-4">
-      <div className="flex flex-wrap items-center gap-3">
-        <OpenAI className="size-5 shrink-0 fill-foreground" />
-        <div className="min-w-0 flex-1">
-          <h3 className="text-sm font-medium">{title}</h3>
-          <div className="mt-0.5 text-xs leading-relaxed text-muted-foreground">{description}</div>
-        </div>
-        {control || secondaryControl ? (
-          <div className="flex shrink-0 flex-wrap items-center justify-end gap-2 has-[button]:w-full has-[button]:flex-col-reverse has-[button]:items-end sm:has-[button]:w-auto sm:has-[button]:flex-row sm:has-[button]:items-center">
-            {secondaryControl}
-            {control}
-          </div>
-        ) : null}
-      </div>
-      {footer.length > 0 ? (
-        <div className="ml-8 mt-2 flex flex-wrap items-center gap-2">{footer}</div>
-      ) : null}
-    </div>
+    <SettingsRow
+      title={title}
+      description={description}
+      control={
+        path ? (
+          <code className="max-w-full text-xs break-all text-muted-foreground select-all sm:max-w-80">
+            {path}
+          </code>
+        ) : (
+          <span className="text-xs text-muted-foreground">{missing}</span>
+        )
+      }
+    />
   );
 }

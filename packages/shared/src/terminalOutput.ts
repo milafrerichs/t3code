@@ -1,620 +1,152 @@
-/** Server/client folds must agree: only the last LIVE_LINES are cursor-addressable, with no wrapping.
- * SGR resets at line boundaries for safe tail cuts; unfinished escapes carry through pending. */
+/** Command output as chat shows it: colours, and lines that redraw in place. Like other agent
+ * clients, this is not a terminal: escapes that move between rows or address the screen are dropped. */
+
+export const TERMINAL_OUTPUT_TAIL_CHARS = 64 * 1024;
+
 export interface TerminalOutputState {
-  /** Fixed lines followed by the live window; contains only SGR escapes. */
+  /** Text whose only escapes are colours and styles (SGR). */
   readonly text: string;
-  readonly truncated: boolean;
-  /** An unfinished escape sequence awaiting the next chunk. */
+  /** The cursor's place in the last line, if not its end, and any unfinished escape. */
   readonly pending: string;
-  readonly screen: TerminalScreen;
-}
-
-/** Canonical SGR parameters; empty means default style. */
-interface Run {
-  readonly pen: string;
-  readonly text: string;
-}
-type Line = ReadonlyArray<Run>;
-
-interface TerminalScreen {
-  /** Scrolled-out lines, each ending in newline, as head + tail. Only the tail grows, so a cut
-   * usually slices the head instead of copying all scrollback on every chunk. */
-  readonly settled: readonly [head: string, tail: string];
-  /** Never empty. */
-  readonly lines: ReadonlyArray<Line>;
-  readonly row: number;
-  readonly col: number;
-  readonly pen: string;
-  readonly saved: { readonly row: number; readonly col: number } | null;
+  /** Earlier output was dropped to keep the tail bounded. */
+  readonly truncated: boolean;
+  /** The style in effect where the last line starts. */
+  readonly linePen: Pen;
 }
 
 export const EMPTY_TERMINAL_OUTPUT: TerminalOutputState = {
   text: "",
-  truncated: false,
   pending: "",
-  screen: { settled: ["", ""], lines: [[]], row: 0, col: 0, pen: "", saved: null },
+  truncated: false,
+  linePen: {},
 };
 
-/** Default command tail, in UTF-16 code units. */
-export const TERMINAL_OUTPUT_TAIL_CHARS = 64 * 1024;
-
-const LIVE_LINES = 64;
-
-const MAX_PENDING_ESCAPE = 64;
-
 const ESC = "\u001b";
+const SGR = new RegExp(`${ESC}\\[[\\d;:]*m`, "gu");
 
-function sgr(pen: string): string {
-  return pen === "" ? `${ESC}[0m` : `${ESC}[0;${pen}m`;
+// A new line or escape ends a control string (OSC, DCS, SOS, PM, APC) that never terminates, and
+// any character outside its grammar ends an escape, so broken output cannot hide what follows.
+// At the end of a chunk, a control string keeps only its opener and an overlong escape is dropped.
+const CONTROLS = new RegExp(
+  [
+    // A complete image may span lines.
+    `${ESC}P[^${ESC}]*${ESC}\\\\`,
+    `${ESC}[\\]PX^_][^\\u0007${ESC}\\n]*(?:\\u0007|${ESC}\\\\|(?=\\n|${ESC}[^\\\\]))`,
+    `(${ESC}[\\]PX^_])[^\\u0007${ESC}\\n]*(${ESC}?)$`,
+    `${ESC}\\[[ -?]*(?:[@-~]|(?=[^ -~]))`,
+    `${ESC}(?:[ -/]+[0-~]|[0-OQ-WYZ\\\\\`-~]|[ -/]*(?=[^ -~]))`,
+    `${ESC}\\[?[ -?]{65,}$`,
+    "[\\0-\\u0007\\u000b\\u000c\\u000e-\\u001a\\u001c-\\u001f\\u007f]",
+  ].join("|"),
+  "gu",
+);
+const KEPT_CONTROL = new RegExp(`^${ESC}\\[(?:[\\d;:]*m|\\d*[CDGK])$`, "u");
+const CURSOR_MOVE = new RegExp(`[\\r\\b]|${ESC}\\[\\d*[CDGK]`, "u");
+const LINE_TOKEN = new RegExp(`${ESC}\\[([\\d;:]*)([CDGKm])|[\\r\\b]|[^\\r\\b${ESC}]+`, "gu");
+const UNFINISHED_ESCAPE = new RegExp(`(?:${ESC}(?:\\[[ -?]*|[ -/]*|[\\]PX^_]${ESC}?))?$`, "u");
+/** How far past a line's end the cursor can move. */
+const MAX_COLUMN = 256;
+
+function simplifyControl(sequence: string, unfinishedString?: string, escape = ""): string {
+  if (unfinishedString !== undefined) return unfinishedString + escape;
+  if (KEPT_CONTROL.test(sequence)) return sequence;
+  return sequence === `${ESC}[J` || sequence === `${ESC}[0J` ? `${ESC}[K` : "";
 }
 
-// Lines stay immutable after a feed, so their measured lengths can be cached.
-const lineLengths = new WeakMap<Line, number>();
-
-function lineLength(line: Line): number {
-  const cached = lineLengths.get(line);
-  if (cached !== undefined) return cached;
-  let length = 0;
-  for (const run of line) length += run.text.length;
-  lineLengths.set(line, length);
-  return length;
-}
-
-// Strip oldest styles to bound work on color-per-character output.
-const MAX_LINE_RUNS = 2_048;
-
-function sliceLine(line: Line, start: number, end: number): Array<Run> {
-  const out: Array<Run> = [];
-  let offset = 0;
-  for (const run of line) {
-    const runEnd = offset + run.text.length;
-    if (runEnd > start && offset < end) {
-      out.push({
-        pen: run.pen,
-        text: run.text.slice(Math.max(0, start - offset), Math.min(run.text.length, end - offset)),
-      });
-    }
-    offset = runEnd;
-    if (offset >= end) break;
+/** Runs one line's cursor moves and erases, so later characters overwrite earlier ones. */
+function foldLine(line: string, linePen: Pen) {
+  let pen = linePen;
+  if (!CURSOR_MOVE.test(line)) {
+    for (const [sequence] of line.matchAll(SGR)) pen = applySgr(pen, sequence);
+    return { text: line, cursor: "", pen };
   }
-  return out;
-}
-
-function pushRun(runs: Array<Run>, run: Run): void {
-  if (run.text.length === 0) return;
-  const last = runs.at(-1);
-  if (last !== undefined && last.pen === run.pen) {
-    runs[runs.length - 1] = { pen: last.pen, text: last.text + run.text };
-  } else {
-    runs.push(run);
-  }
-}
-
-/** Mutates only lines owned by this feed. */
-function trimLineStart(runs: Array<Run>, count: number): void {
-  let dropped = 0;
-  let remaining = count;
-  while (remaining > 0 && dropped < runs.length) {
-    const run = runs[dropped]!;
-    if (run.text.length <= remaining) {
-      remaining -= run.text.length;
-      dropped += 1;
-    } else {
-      runs[dropped] = { pen: run.pen, text: run.text.slice(remaining) };
-      remaining = 0;
-    }
-  }
-  if (dropped > 0) runs.splice(0, dropped);
-}
-
-function writeLine(line: Line, col: number, text: string, pen: string): Line {
-  const length = lineLength(line);
-  if (col === length) {
-    const runs = line.slice();
-    pushRun(runs, { pen, text });
-    return runs;
-  }
-  const runs: Array<Run> = [];
-  for (const run of sliceLine(line, 0, Math.min(col, length))) pushRun(runs, run);
-  if (col > length) pushRun(runs, { pen: "", text: " ".repeat(col - length) });
-  pushRun(runs, { pen, text });
-  for (const run of sliceLine(line, col + text.length, length)) pushRun(runs, run);
-  return runs;
-}
-
-/** Erase in line: 0 cursor to end, 1 start to cursor, 2 whole line. */
-function eraseLine(line: Line, col: number, mode: number): Line {
-  const length = lineLength(line);
-  if (mode === 0) return sliceLine(line, 0, col);
-  if (mode === 1) {
-    const runs: Array<Run> = [];
-    pushRun(runs, { pen: "", text: " ".repeat(Math.min(col + 1, length)) });
-    for (const run of sliceLine(line, col + 1, length)) pushRun(runs, run);
-    return runs;
-  }
-  return mode === 2 ? [] : line;
-}
-
-function serializeLine(line: Line): string {
-  let out = "";
-  let current = "";
-  for (const run of line) {
-    if (run.pen !== current) {
-      out += sgr(run.pen);
-      current = run.pen;
-    }
-    out += run.text;
-  }
-  return current === "" ? out : out + sgr("");
-}
-
-interface Attributes {
-  bold: boolean;
-  dim: boolean;
-  italic: boolean;
-  underline: boolean;
-  strike: boolean;
-  inverse: boolean;
-  fg: string;
-  bg: string;
-}
-
-function parsePen(pen: string): Attributes {
-  const attributes: Attributes = {
-    bold: false,
-    dim: false,
-    italic: false,
-    underline: false,
-    strike: false,
-    inverse: false,
-    fg: "",
-    bg: "",
-  };
-  if (pen !== "") applySgr(attributes, pen.split(";").map(Number));
-  return attributes;
-}
-
-function formatPen(attributes: Attributes): string {
-  const parts: Array<string> = [];
-  if (attributes.bold) parts.push("1");
-  if (attributes.dim) parts.push("2");
-  if (attributes.italic) parts.push("3");
-  if (attributes.underline) parts.push("4");
-  if (attributes.inverse) parts.push("7");
-  if (attributes.strike) parts.push("9");
-  if (attributes.fg !== "") parts.push(attributes.fg);
-  if (attributes.bg !== "") parts.push(attributes.bg);
-  return parts.join(";");
-}
-
-/** Reads 5;n or 2;r;g;b colors; returns the code and next index. */
-function extendedColor(
-  code: number,
-  params: ReadonlyArray<number>,
-  index: number,
-): [string | undefined, number] {
-  const mode = params[index + 1];
-  if (mode === 5) {
-    const value = params[index + 2];
-    return value === undefined || value > 255
-      ? [undefined, index + 3]
-      : [`${code};5;${value}`, index + 3];
-  }
-  if (mode === 2) {
-    const [r, g, b] = [params[index + 2], params[index + 3], params[index + 4]];
-    if (r === undefined || g === undefined || b === undefined) return [undefined, index + 5];
-    return [`${code};2;${r & 255};${g & 255};${b & 255}`, index + 5];
-  }
-  return [undefined, index + 2];
-}
-
-function applySgr(attributes: Attributes, params: ReadonlyArray<number>): void {
-  if (params.length === 0) params = [0];
-  for (let index = 0; index < params.length;) {
-    const code = params[index]!;
-    if (code === 0 || Number.isNaN(code)) {
-      Object.assign(attributes, parsePen(""));
-    } else if (code === 1) attributes.bold = true;
-    else if (code === 2) attributes.dim = true;
-    else if (code === 3) attributes.italic = true;
-    else if (code === 4) attributes.underline = true;
-    else if (code === 7) attributes.inverse = true;
-    else if (code === 9) attributes.strike = true;
-    else if (code === 22) attributes.bold = attributes.dim = false;
-    else if (code === 23) attributes.italic = false;
-    else if (code === 24) attributes.underline = false;
-    else if (code === 27) attributes.inverse = false;
-    else if (code === 29) attributes.strike = false;
-    else if ((code >= 30 && code <= 37) || (code >= 90 && code <= 97)) attributes.fg = String(code);
-    else if ((code >= 40 && code <= 47) || (code >= 100 && code <= 107))
-      attributes.bg = String(code);
-    else if (code === 39) attributes.fg = "";
-    else if (code === 49) attributes.bg = "";
-    else if (code === 38 || code === 48 || code === 58) {
-      // 58 (underline colour) is consumed but not kept: nothing renders it.
-      const [color, next] = extendedColor(code, params, index);
-      if (color !== undefined && code !== 58) attributes[code === 38 ? "fg" : "bg"] = color;
-      index = next;
-      continue;
-    }
-    index += 1;
-  }
-}
-
-const STRING_SEQUENCE_INTRODUCERS = new Set(["]", "P", "X", "_", "^"]);
-
-/** Length of a complete escape sequence starting at `index` (an ESC), or -1 if unfinished. */
-function escapeLength(input: string, index: number): number {
-  const next = input[index + 1];
-  if (next === undefined) return -1;
-  // A second ESC restarts the sequence.
-  if (next === ESC) return 1;
-  if (next === "[") {
-    for (let cursor = index + 2; cursor < input.length; cursor += 1) {
-      const code = input.charCodeAt(cursor);
-      if (code >= 0x40 && code <= 0x7e) return cursor - index + 1;
-    }
-    return -1;
-  }
-  if (STRING_SEQUENCE_INTRODUCERS.has(next)) {
-    // BEL/ST ends string sequences; also stop at newlines so stray binary introducers cannot hide later output.
-    for (let cursor = index + 2; cursor < input.length; cursor += 1) {
-      if (input[cursor] === "\u0007") return cursor - index + 1;
-      if (input[cursor] === "\n") return cursor - index;
-      // Like xterm.js, an ESC that does not start ST ends the string and begins the next sequence.
-      if (input[cursor] === ESC) {
-        if (cursor + 1 >= input.length) return -1;
-        return input[cursor + 1] === "\\" ? cursor - index + 2 : cursor - index;
-      }
-    }
-    return -1;
-  }
-  // ECMA-35: any intermediate bytes (0x20-0x2F, e.g. charset designations, DECALN) precede one final byte.
-  let cursor = index + 1;
-  while (
-    cursor < input.length &&
-    input.charCodeAt(cursor) >= 0x20 &&
-    input.charCodeAt(cursor) <= 0x2f
-  ) {
-    cursor += 1;
-  }
-  if (cursor >= input.length) return -1;
-  // After intermediates, a control or ESC is not a final byte; end before it so it is still processed.
-  const final = input.charCodeAt(cursor);
-  if (cursor > index + 1 && (final < 0x30 || final > 0x7e)) return cursor - index;
-  return cursor - index + 1;
-}
-
-const penTransitions = new Map<string, string>();
-
-// Colon color sub-parameters carry an optional color-space id absent from the semicolon form.
-function csiParams(params: string): Array<number> {
-  const numbers: Array<number> = [];
-  // After a semicolon-form 38/48/58 the next part is its mode, then that many
-  // colour values; tracking them keeps a value from being read as a code.
-  let pending: "code" | "mode" | number = "code";
-  for (const part of params.split(";")) {
-    const sub = part.split(":").map(Number);
-    const head = sub[0]!;
-    if (typeof pending === "number") {
-      numbers.push(head);
-      pending = pending > 1 ? pending - 1 : "code";
-      continue;
-    }
-    if (pending === "mode") {
-      pending = "code";
-      if (sub.length === 1) {
-        numbers.push(head);
-        if (head === 5 || head === 2) pending = head === 5 ? 1 : 3;
-        continue;
-      }
-      // xterm also takes the mode's fields after colons (`38;2:255:0:0`).
-      if (head === 2 && sub.length >= 5) sub.splice(1, 1);
-      numbers.push(...sub.slice(0, head === 5 ? 2 : head === 2 ? 4 : 1));
-      continue;
-    }
-    if (sub.length === 1) {
-      numbers.push(head);
-      if (head === 38 || head === 48 || head === 58) pending = "mode";
-      continue;
-    }
-    if (head !== 38 && head !== 48 && head !== 58) {
-      // Other sub-parameters pick a style variant (`4:3` curly underline); keep
-      // only the head, except that `4:0` turns underline off.
-      numbers.push(head === 4 && sub[1] === 0 ? 24 : head);
-      continue;
-    }
-    if (sub[1] === 2 && sub.length >= 6) sub.splice(2, 1);
-    // The group is one parameter, so fields past its mode's length must not
-    // leak out as SGR codes of their own. Indexed colour has no colour-space id.
-    numbers.push(...sub.slice(0, sub[1] === 5 ? 3 : sub[1] === 2 ? 5 : 2));
-  }
-  return numbers;
-}
-
-class Terminal {
-  settledHead: string;
-  settledTail: string;
-  lines: Array<Line>;
-  row: number;
-  col: number;
-  pen: string;
-  saved: { row: number; col: number } | null;
-  /** Output was discarded on purpose (scrollback cleared or window over budget). */
-  dropped = false;
-  readonly maxChars: number;
-  /** Lines created during this feed, which it may extend in place. */
-  private readonly owned = new WeakSet<Line>();
-
-  constructor(screen: TerminalScreen, maxChars: number) {
-    this.maxChars = maxChars;
-    [this.settledHead, this.settledTail] = screen.settled;
-    this.lines = screen.lines.slice();
-    this.row = screen.row;
-    this.col = screen.col;
-    this.pen = screen.pen;
-    this.saved = screen.saved;
-  }
-
-  write(text: string): void {
-    let line = this.lines[this.row]!;
-    const length = lineLength(line);
-    if (this.col === length && this.owned.has(line)) {
-      pushRun(line as Array<Run>, { pen: this.pen, text });
-      lineLengths.set(line, length + text.length);
-    } else {
-      line = writeLine(line, this.col, text, this.pen);
-      this.owned.add(line);
-    }
-    this.col += text.length;
-    if (line.length > MAX_LINE_RUNS) {
-      // Flatten old runs so later trimming stays cheap.
-      const keep = line.length - MAX_LINE_RUNS / 8;
-      const plain = line
-        .slice(0, keep)
-        .map((run) => run.text)
-        .join("");
-      line = [{ pen: "", text: plain }, ...line.slice(keep)];
-      this.owned.add(line);
-    }
-    // Trim each write to maxChars columns so results do not depend on chunk boundaries.
-    let current = lineLength(line);
-    if (current > this.maxChars) {
-      let removed = current - this.maxChars;
-      if (!this.owned.has(line)) {
-        line = line.slice();
-        this.owned.add(line);
-      }
-      trimLineStart(line as Array<Run>, removed);
-      // Never start on a lone low surrogate.
-      const first = line[0]?.text.charCodeAt(0) ?? 0;
-      if (first >= 0xdc00 && first <= 0xdfff) {
-        trimLineStart(line as Array<Run>, 1);
-        removed += 1;
-      }
-      current -= removed;
-      this.dropped = true;
-      this.col = Math.max(0, this.col - removed);
-      if (this.saved !== null && this.saved.row === this.row) {
-        this.saved = { ...this.saved, col: Math.max(0, this.saved.col - removed) };
-      }
-    }
-    lineLengths.set(line, current);
-    this.lines[this.row] = line;
-  }
-
-  newline(): void {
-    this.row += 1;
-    this.col = 0;
-    if (this.row === this.lines.length) this.lines.push([]);
-    while (this.lines.length > LIVE_LINES) this.scrollOut();
-  }
-
-  scrollOut(): number {
-    const line = this.lines.shift()!;
-    this.settle(line);
-    this.row -= 1;
-    if (this.saved !== null) this.saved = { ...this.saved, row: Math.max(0, this.saved.row - 1) };
-    return lineLength(line);
-  }
-
-  settle(line: Line): void {
-    this.settledTail += `${serializeLine(line)}\n`;
-    if (this.settledHead.length + this.settledTail.length > 2 * this.maxChars) {
-      [this.settledHead, this.settledTail = ""] = terminalOutputTailParts(
-        [this.settledHead, this.settledTail],
-        this.maxChars,
-      ).parts;
-      this.dropped = true;
-    }
-  }
-
-  moveTo(row: number, col: number): void {
-    this.row = Math.max(0, Math.min(this.lines.length - 1, row));
-    // A huge column (ESC[999999999C) would otherwise pad a line past any string limit.
-    this.col = Math.max(0, Math.min(TERMINAL_OUTPUT_TAIL_CHARS, col));
-  }
-
-  csi(params: string, final: string): void {
-    if (!/^[\d;:]*$/u.test(params) || (final !== "m" && params.includes(":"))) return;
+  const plain = penSgr({});
+  const characters: Array<string> = [];
+  const styles: Array<string> = [];
+  let style = penSgr(pen);
+  let column = 0;
+  for (const [token, param = "", final] of line.matchAll(LINE_TOKEN)) {
+    const count = Math.max(1, Number(param));
     if (final === "m") {
-      const key = `${this.pen}|${params}`;
-      let pen = penTransitions.get(key);
-      if (pen === undefined) {
-        const attributes = parsePen(this.pen);
-        applySgr(attributes, params === "" ? [] : csiParams(params));
-        pen = formatPen(attributes);
-        if (penTransitions.size >= 512) penTransitions.clear();
-        penTransitions.set(key, pen);
+      pen = applySgr(pen, token);
+      style = penSgr(pen);
+    } else if (final === "K") {
+      if (param === "1") {
+        characters.fill(" ", 0, column + 1);
+        styles.fill(plain, 0, column + 1);
+      } else {
+        characters.length = Number(param) === 0 ? Math.min(characters.length, column) : 0;
       }
-      this.pen = pen;
-      return;
-    }
-    const numbers = params === "" ? [] : csiParams(params);
-    const count = Math.max(1, numbers[0] || 1);
-    switch (final) {
-      case "A":
-        return this.moveTo(this.row - count, this.col);
-      case "B":
-        return this.moveTo(this.row + count, this.col);
-      case "C":
-        return this.moveTo(this.row, this.col + count);
-      case "D":
-        return this.moveTo(this.row, this.col - count);
-      case "E":
-        return this.moveTo(this.row + count, 0);
-      case "F":
-        return this.moveTo(this.row - count, 0);
-      case "G":
-        return this.moveTo(this.row, count - 1);
-      case "H":
-      case "f":
-        // Rows count from the top of the window: there is no fixed screen height.
-        return this.moveTo(count - 1, Math.max(1, numbers[1] || 1) - 1);
-      case "K":
-        this.lines[this.row] = eraseLine(this.lines[this.row]!, this.col, numbers[0] ?? 0);
-        return;
-      case "J": {
-        const mode = numbers[0] ?? 0;
-        if (mode === 0) {
-          this.lines[this.row] = eraseLine(this.lines[this.row]!, this.col, 0);
-          this.lines.length = this.row + 1;
-        } else if (mode === 1) {
-          for (let row = 0; row < this.row; row += 1) this.lines[row] = [];
-          this.lines[this.row] = eraseLine(this.lines[this.row]!, this.col, 1);
-        } else if (mode === 3) {
-          if (this.settledHead !== "" || this.settledTail !== "") this.dropped = true;
-          this.settledHead = "";
-          this.settledTail = "";
-        } else if (mode === 2) {
-          this.lines = [[]];
-          this.row = 0;
-          this.col = 0;
-        }
-        return;
+    } else if (token === "\r") column = 0;
+    else if (token === "\b") column = Math.max(0, column - 1);
+    else if (final !== undefined) {
+      const target =
+        final === "G" ? count - 1 : final === "C" ? column + count : Math.max(0, column - count);
+      column = Math.min(target, Math.max(characters.length, MAX_COLUMN));
+    } else {
+      for (let blank = characters.length; blank < column; blank += 1) {
+        characters[blank] = " ";
+        styles[blank] = plain;
       }
-      case "s":
-        this.saved = { row: this.row, col: this.col };
-        return;
-      case "u":
-        if (this.saved !== null) this.moveTo(this.saved.row, this.saved.col);
-        return;
-      default:
+      for (const character of token) {
+        characters[column] = character;
+        styles[column] = style;
+        column += 1;
+      }
     }
   }
-
-  escape(sequence: string): void {
-    if (sequence[1] === "[") {
-      this.csi(sequence.slice(2, -1), sequence.at(-1)!);
-    } else if (sequence === `${ESC}7`) {
-      this.saved = { row: this.row, col: this.col };
-    } else if (sequence === `${ESC}8`) {
-      if (this.saved !== null) this.moveTo(this.saved.row, this.saved.col);
-    } else if (sequence === `${ESC}M`) {
-      this.moveTo(this.row - 1, this.col);
-    }
+  let text = "";
+  let written = penSgr(linePen);
+  for (const [index, character] of characters.entries()) {
+    if (styles[index] !== written) text += written = styles[index]!;
+    text += character;
   }
-
-  /** Applies `input`; returns the unfinished escape left at its end. */
-  feed(input: string): string {
-    let printable = 0;
-    const flush = (end: number) => {
-      if (end > printable) this.write(input.slice(printable, end));
-    };
-    for (let index = 0; index < input.length; index += 1) {
-      const code = input.charCodeAt(index);
-      if (code === 0x09 || (code >= 0x20 && code !== 0x7f && (code < 0x80 || code > 0x9f))) {
-        continue;
-      }
-      flush(index);
-      printable = index + 1;
-      if (code === 0x0a) this.newline();
-      else if (code === 0x0d) this.col = 0;
-      else if (code === 0x08) this.col = Math.max(0, this.col - 1);
-      else if (code === 0x1b) {
-        const length = escapeLength(input, index);
-        if (length === -1) {
-          const fragment = input.slice(index);
-          if (fragment.length <= MAX_PENDING_ESCAPE) return fragment;
-          // Retain the introducer and possible ST prefix so long string payloads stay hidden until termination.
-          if (STRING_SEQUENCE_INTRODUCERS.has(fragment[1]!)) {
-            return fragment.slice(0, 2) + (fragment.endsWith(ESC) ? ESC : "");
-          }
-          return "";
-        }
-        this.escape(input.slice(index, index + length));
-        index += length - 1;
-        printable = index + 1;
-      }
-    }
-    flush(input.length);
-    return "";
-  }
+  if (style !== written) text += style;
+  const offset = column - characters.length;
+  const cursor =
+    offset === 0 ? "" : column === 0 ? "\r" : `${ESC}[${Math.abs(offset)}${offset < 0 ? "D" : "C"}`;
+  return { text, cursor, pen };
 }
 
-/** The active style at `index` of `text` and where a cut there may safely start. */
-function styleAt(text: string, index: number): { readonly start: number; readonly prefix: string } {
-  const lineStart = text.lastIndexOf("\n", index - 1) + 1;
-  let prefix = "";
-  let cursor = lineStart;
-  while (cursor < index) {
-    const found = text.indexOf(`${ESC}[`, cursor);
-    if (found === -1 || found >= index) break;
-    const end = text.indexOf("m", found);
-    if (end === -1) break;
-    if (end >= index) return { start: end + 1, prefix: text.slice(found, end + 1) };
-    prefix = text.slice(found, end + 1);
-    cursor = end + 1;
+function foldTerminalOutput(
+  raw: string,
+  linePen: Pen,
+): Pick<TerminalOutputState, "text" | "pending" | "linePen"> {
+  const controlled = raw.replace(CONTROLS, simplifyControl);
+  const end = controlled.search(UNFINISHED_ESCAPE);
+  const lines = controlled.slice(0, end).split("\n");
+  const last = lines.pop() ?? "";
+  let pen = linePen;
+  let text = "";
+  for (const line of lines) {
+    const folded = foldLine(line.replace(/\r+$/u, ""), pen);
+    text += `${folded.text}\n`;
+    pen = folded.pen;
   }
-  return { start: index, prefix: prefix === sgr("") ? "" : prefix };
+  const folded = foldLine(last, pen);
+  return {
+    text: text + folded.text,
+    pending: folded.cursor + controlled.slice(end),
+    linePen: pen,
+  };
 }
 
-/** Keeps the last `maxChars`, preferring to start on a fresh line. */
-export function terminalOutputTail(
-  text: string,
-  maxChars: number,
-): { readonly text: string; readonly truncated: boolean } {
-  if (text.length <= maxChars) return { text, truncated: false };
+/** Keeps the end of the text in its colours, starting on a fresh line when one is near the cut. */
+function keepTail(text: string, maxChars: number): string {
+  if (text.length <= maxChars) return text;
   let start = text.length - maxChars;
-  const newline = text.indexOf("\n", start);
-  // Drop the partial first line unless that would discard most of the tail.
+  const newline = text.indexOf("\n", start - 1);
   if (newline !== -1 && newline - start < maxChars / 4) {
-    return { text: text.slice(newline + 1), truncated: true };
+    start = newline + 1;
+  } else {
+    const escape = text.lastIndexOf(ESC, start - 1);
+    if (escape !== -1) start = Math.max(start, text.indexOf("m", escape) + 1);
+    if (/[\udc00-\udfff]/u.test(text[start] ?? "")) start += 1;
   }
-  // Cutting inside a line: never split an escape, and keep the colour in force.
-  const style = styleAt(text, start);
-  start = style.start;
-  // Never start on a lone low surrogate.
-  const first = text.charCodeAt(start);
-  if (first >= 0xdc00 && first <= 0xdfff) start += 1;
-  return { text: style.prefix + text.slice(start), truncated: true };
-}
-
-/**
- * terminalOutputTail of the parts' concatenation, kept as parts. V8 copies a concatenated string
- * the first time it is searched or sliced, so a newline cut slices only the part it lands in.
- */
-function terminalOutputTailParts(
-  parts: readonly [string, ...Array<string>],
-  maxChars: number,
-): { readonly parts: readonly [string, ...Array<string>]; readonly truncated: boolean } {
-  let total = 0;
-  for (const part of parts) total += part.length;
-  if (total <= maxChars) return { parts, truncated: false };
-  const start = total - maxChars;
-  let offset = 0;
-  for (let index = 0; index < parts.length; index += 1) {
-    const part = parts[index]!;
-    if (offset + part.length > start) {
-      const newline = part.indexOf("\n", Math.max(0, start - offset));
-      if (newline !== -1) {
-        if (offset + newline - start >= maxChars / 4) break;
-        return { parts: [part.slice(newline + 1), ...parts.slice(index + 1)], truncated: true };
-      }
-    }
-    offset += part.length;
-  }
-  return { parts: [terminalOutputTail(parts.join(""), maxChars).text], truncated: true };
+  let pen: Pen = {};
+  for (const [sequence] of text.slice(0, start).matchAll(SGR)) pen = applySgr(pen, sequence);
+  const style = penSgr(pen);
+  return (style === penSgr({}) ? "" : style) + text.slice(start);
 }
 
 export function appendTerminalOutput(
@@ -622,83 +154,20 @@ export function appendTerminalOutput(
   chunk: string,
   maxChars: number = TERMINAL_OUTPUT_TAIL_CHARS,
 ): TerminalOutputState {
-  const input = state.pending + chunk;
-  if (input.length === 0) return state;
-  const terminal = new Terminal(state.screen, maxChars);
-  const pending = terminal.feed(input);
-  let truncated = state.truncated;
-  let windowChars = terminal.lines.reduce((total, line) => total + lineLength(line), 0);
-  while (windowChars > maxChars && terminal.row > 0) windowChars -= terminal.scrollOut();
-  // Lines below a cursor that moved up can't scroll out; they keep only their ends.
-  if (windowChars > maxChars) {
-    let budget = maxChars;
-    for (let row = 0; row <= terminal.row; row += 1) budget -= lineLength(terminal.lines[row]!);
-    for (let row = terminal.row + 1; row < terminal.lines.length; row += 1) {
-      const line = terminal.lines[row]!;
-      const length = lineLength(line);
-      const keep = Math.max(0, Math.min(length, budget));
-      if (keep < length) {
-        truncated = true;
-        terminal.lines[row] = sliceLine(line, length - keep, length);
-        if (terminal.saved !== null && terminal.saved.row === row) {
-          terminal.saved = {
-            ...terminal.saved,
-            col: Math.max(0, terminal.saved.col - (length - keep)),
-          };
-        }
-      }
-      budget -= keep;
-    }
-  }
-  if (terminal.dropped) truncated = true;
-  const settled = terminalOutputTailParts([terminal.settledHead, terminal.settledTail], maxChars);
-  const window = terminal.lines.map(serializeLine).join("\n");
-  const tail = terminalOutputTailParts([...settled.parts, window], maxChars);
+  // Only the current line can still change.
+  const settled = state.text.lastIndexOf("\n") + 1;
+  const folded = foldTerminalOutput(
+    state.text.slice(settled) + state.pending + chunk,
+    state.linePen,
+  );
+  const full = state.text.slice(0, settled) + folded.text;
+  const text = keepTail(full, maxChars);
   return {
-    text: tail.parts.reduce((text, part) => text + part, ""),
-    truncated: truncated || settled.truncated || tail.truncated,
-    pending,
-    screen: {
-      settled: [settled.parts[0], settled.parts[1] ?? ""],
-      lines: terminal.lines,
-      row: terminal.row,
-      col: terminal.col,
-      pen: terminal.pen,
-      saved: terminal.saved,
-    },
+    text,
+    pending: folded.pending,
+    linePen: folded.linePen,
+    truncated: state.truncated || text.length < full.length,
   };
-}
-
-/** Rebuilds state from empty, including cursor/style/pending escapes, so later raw chunks fold identically. */
-export function terminalOutputResumeText(state: TerminalOutputState): string {
-  const { screen } = state;
-  const lastRow = screen.lines.length - 1;
-  // Moves are relative to the last line, and a viewer only holds the lines in `text`.
-  let reachable = 0;
-  let cursor = 0;
-  while (reachable < LIVE_LINES - 1) {
-    const newline = state.text.indexOf("\n", cursor);
-    if (newline === -1) break;
-    reachable += 1;
-    cursor = newline + 1;
-  }
-  const up = (row: number) => Math.min(lastRow - row, reachable);
-  const goTo = (row: number, col: number) =>
-    (up(row) > 0 ? `${ESC}[${up(row)}A` : "") + `${ESC}[${col + 1}G`;
-  let suffix = "";
-  if (screen.saved !== null) {
-    suffix += `${goTo(screen.saved.row, screen.saved.col)}${ESC}7`;
-    if (up(screen.saved.row) > 0) suffix += `${ESC}[${up(screen.saved.row)}B`;
-  }
-  if (
-    screen.saved !== null ||
-    screen.row < lastRow ||
-    screen.col !== lineLength(screen.lines[screen.row]!)
-  ) {
-    suffix += goTo(screen.row, screen.col);
-  }
-  if (screen.pen !== "") suffix += sgr(screen.pen);
-  return state.text + suffix + state.pending;
 }
 
 export function normalizeTerminalOutput(
@@ -707,6 +176,10 @@ export function normalizeTerminalOutput(
 ): { readonly text: string; readonly truncated: boolean } {
   const state = appendTerminalOutput(EMPTY_TERMINAL_OUTPUT, text, maxChars);
   return { text: state.text, truncated: state.truncated };
+}
+
+export function terminalOutputPlainText(text: string): string {
+  return foldTerminalOutput(text, {}).text.replace(SGR, "");
 }
 
 export interface TerminalSpan {
@@ -763,7 +236,12 @@ export const TERMINAL_PALETTES = {
   ],
 } as const;
 
-function xtermColor(index: number, palette: ReadonlyArray<string>): string {
+/** Resolves the SGR parameters that set a foreground colour. */
+function cssColor(params: string, palette: ReadonlyArray<string>): string {
+  const [code = 0, , ...values] = params.split(";").map(Number);
+  if (code !== 38) return palette[code < 90 ? code - 30 : code - 82]!;
+  if (values.length === 3) return `rgb(${values.join(",")})`;
+  const index = values[0]!;
   if (index < 16) return palette[index]!;
   if (index >= 232) {
     const level = 8 + (index - 232) * 10;
@@ -772,22 +250,6 @@ function xtermColor(index: number, palette: ReadonlyArray<string>): string {
   const cube = index - 16;
   const channel = (value: number) => (value === 0 ? 0 : 55 + value * 40);
   return `rgb(${channel(Math.floor(cube / 36))},${channel(Math.floor(cube / 6) % 6)},${channel(cube % 6)})`;
-}
-
-function resolveColor(
-  code: string,
-  base: number,
-  palette: ReadonlyArray<string>,
-): string | undefined {
-  const parts = code.split(";").map(Number);
-  const head = parts[0]!;
-  if (head === base + 8) {
-    if (parts[1] === 5) return xtermColor(parts[2]!, palette);
-    return `rgb(${parts[2]},${parts[3]},${parts[4]})`;
-  }
-  if (head >= base && head <= base + 7) return palette[head - base];
-  if (head >= base + 60 && head <= base + 67) return palette[head - base - 52];
-  return undefined;
 }
 
 type Rgb = readonly [number, number, number];
@@ -815,14 +277,88 @@ function contrastRatio(a: Rgb, b: Rgb): number {
   return (Math.max(first, second) + 0.05) / (Math.min(first, second) + 0.05);
 }
 
-function spanStyle(pen: string, palette: ReadonlyArray<string>): TerminalSpanStyle | null {
-  if (pen === "") return null;
-  const attributes = parsePen(pen);
-  let color = attributes.fg === "" ? undefined : resolveColor(attributes.fg, 30, palette);
-  let backgroundColor = attributes.bg === "" ? undefined : resolveColor(attributes.bg, 40, palette);
-  if (attributes.inverse) {
-    [color, backgroundColor] = [backgroundColor, color ?? palette[7]];
+interface Pen {
+  bold?: boolean;
+  dim?: boolean;
+  italic?: boolean;
+  underline?: boolean;
+  strike?: boolean;
+  inverse?: boolean;
+  /** SGR parameters that select each colour as a foreground. */
+  color?: string | undefined;
+  backgroundColor?: string | undefined;
+}
+
+/** One code per entry; the colon form of a colour also carries a colour space, which is dropped. */
+function sgrCodes(sequence: string): Array<number> {
+  return sequence
+    .slice(2, -1)
+    .split(";")
+    .flatMap((param) => {
+      const parts = param.split(":");
+      if (parts[0] === "4" && parts.length > 1) return [parts[1] === "0" ? 24 : 4];
+      if (parts[1] === "2" && parts.length > 5) parts.splice(2, 1);
+      return parts.map(Number);
+    });
+}
+
+function applySgr(pen: Pen, sequence: string): Pen {
+  const codes = sgrCodes(sequence);
+  let next = { ...pen };
+  for (let index = 0; index < codes.length; index += 1) {
+    const code = codes[index]!;
+    if (code === 0) next = {};
+    else if (code === 1) next.bold = true;
+    else if (code === 2) next.dim = true;
+    else if (code === 3) next.italic = true;
+    else if (code === 4) next.underline = true;
+    else if (code === 7) next.inverse = true;
+    else if (code === 9) next.strike = true;
+    else if (code === 22) next.bold = next.dim = false;
+    else if (code === 23) next.italic = false;
+    else if (code === 24) next.underline = false;
+    else if (code === 27) next.inverse = false;
+    else if (code === 29) next.strike = false;
+    else if (code >= 30 && code <= 37) next.color = `${code}`;
+    else if (code >= 90 && code <= 97) next.color = `${code}`;
+    else if (code >= 40 && code <= 47) next.backgroundColor = `${code - 10}`;
+    else if (code >= 100 && code <= 107) next.backgroundColor = `${code - 10}`;
+    else if (code === 39) next.color = undefined;
+    else if (code === 49) next.backgroundColor = undefined;
+    else if (code === 38 || code === 48 || code === 58) {
+      const rgb = codes[index + 1] === 2;
+      const values = codes.slice(index + 2, index + (rgb ? 5 : 3));
+      index += rgb ? 4 : 2;
+      if (values.length < (rgb ? 3 : 1) || values.some((value) => value > 255)) continue;
+      const color = `38;${rgb ? 2 : 5};${values.join(";")}`;
+      // Nothing renders 58, the underline colour.
+      if (code === 38) next.color = color;
+      if (code === 48) next.backgroundColor = color;
+    }
   }
+  return next;
+}
+
+/** One sequence that sets exactly this pen, whatever was active before. */
+function penSgr(pen: Pen): string {
+  const codes = [
+    "0",
+    pen.bold && "1",
+    pen.dim && "2",
+    pen.italic && "3",
+    pen.underline && "4",
+    pen.inverse && "7",
+    pen.strike && "9",
+    pen.color,
+    pen.backgroundColor?.replace(/^\d+/u, (code) => `${Number(code) + 10}`),
+  ];
+  return `${ESC}[${codes.filter(Boolean).join(";")}m`;
+}
+
+function spanStyle(pen: Pen, palette: ReadonlyArray<string>): TerminalSpanStyle | null {
+  let color = pen.color && cssColor(pen.color, palette);
+  let backgroundColor = pen.backgroundColor && cssColor(pen.backgroundColor, palette);
+  if (pen.inverse) [color, backgroundColor] = [backgroundColor, color ?? palette[7]];
   // Badges like "PASS" on green assume a terminal's own palette; keep their text readable.
   if (backgroundColor !== undefined) {
     const background = parseCssColor(backgroundColor);
@@ -831,24 +367,25 @@ function spanStyle(pen: string, palette: ReadonlyArray<string>): TerminalSpanSty
       background !== undefined &&
       (foreground === undefined || contrastRatio(foreground, background) < 3)
     ) {
-      color = luminance(background) > 0.35 ? "#1f2328" : "#ffffff";
+      color = luminance(background) > 0.3 ? "#1f2328" : "#ffffff";
     }
   }
-  const textDecorationLine = attributes.underline
-    ? attributes.strike
+  const textDecorationLine = pen.underline
+    ? pen.strike
       ? "underline line-through"
       : "underline"
-    : attributes.strike
+    : pen.strike
       ? "line-through"
       : undefined;
-  return {
+  const style: TerminalSpanStyle = {
     ...(color === undefined ? {} : { color }),
     ...(backgroundColor === undefined ? {} : { backgroundColor }),
-    ...(attributes.bold ? { fontWeight: "600" } : {}),
-    ...(attributes.dim ? { opacity: 0.65 } : {}),
-    ...(attributes.italic ? { fontStyle: "italic" } : {}),
+    ...(pen.bold ? { fontWeight: "600" } : {}),
+    ...(pen.dim ? { opacity: 0.65 } : {}),
+    ...(pen.italic ? { fontStyle: "italic" } : {}),
     ...(textDecorationLine === undefined ? {} : { textDecorationLine }),
   };
+  return Object.keys(style).length === 0 ? null : style;
 }
 
 /** Caps styled spans at maxSpans, then emits one plain remainder to bound DOM/native nodes. */
@@ -858,40 +395,20 @@ export function terminalOutputSpans(
   maxSpans = 2_000,
 ): ReadonlyArray<TerminalSpan> {
   const spans: Array<TerminalSpan> = [];
-  const styles = new Map<string, TerminalSpanStyle | null>();
-  let pen = "";
+  let pen: Pen = {};
   let cursor = 0;
-  const push = (end: number) => {
-    if (end <= cursor) return;
-    let style = styles.get(pen);
-    if (style === undefined) {
-      style = spanStyle(pen, palette);
-      styles.set(pen, style);
+  for (const match of text.matchAll(SGR)) {
+    if (match.index > cursor) {
+      spans.push({ text: text.slice(cursor, match.index), style: spanStyle(pen, palette) });
     }
-    spans.push({ text: text.slice(cursor, end), style });
-  };
-  while (cursor < text.length) {
-    const escape = text.indexOf(`${ESC}[`, cursor);
-    if (escape === -1 || spans.length >= maxSpans) break;
-    push(escape);
-    const end = text.indexOf("m", escape);
-    if (end === -1) break;
-    const params = text.slice(escape + 2, end);
-    pen = params === "0" ? "" : params.replace(/^0;/u, "");
-    cursor = end + 1;
-  }
-  if (cursor < text.length) {
+    cursor = match.index + match[0].length;
+    pen = applySgr(pen, match[0]);
     if (spans.length >= maxSpans) {
-      spans.push({ text: terminalOutputPlainText(text.slice(cursor)), style: null });
-    } else {
-      push(text.length);
+      pen = {};
+      break;
     }
   }
+  const rest = text.slice(cursor).replace(SGR, "");
+  if (rest !== "") spans.push({ text: rest, style: spanStyle(pen, palette) });
   return spans;
-}
-
-const SGR_PATTERN = new RegExp(`${ESC}\\[[0-9;]*m`, "gu");
-
-export function terminalOutputPlainText(text: string): string {
-  return text.replace(SGR_PATTERN, "");
 }

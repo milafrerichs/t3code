@@ -106,7 +106,7 @@ const USE_PROMPT_BY_KIND: Record<CodexArtifactTemplateKind, (skill: string) => s
   slack: (skill) => `Draft a Slack message using this ${skill} about…`,
 };
 
-export function codexArtifactTemplateUsePrompt(template: CodexArtifactTemplate): string {
+function codexArtifactTemplateUsePrompt(template: CodexArtifactTemplate): string {
   return USE_PROMPT_BY_KIND[template.artifactKind](`$${template.skillName}`);
 }
 
@@ -114,10 +114,11 @@ export function codexArtifactTemplatePresentationLabel(kind: CodexArtifactTempla
   return CODEX_ARTIFACT_TEMPLATE_LABEL_BY_KIND[kind];
 }
 
-export function appendCodexArtifactTemplateUsePrompt(
+/** The use prompt to add at the end of `draft`, or null when the draft already ends with it. */
+export function codexArtifactTemplatePromptToAppend(
   draft: string,
   template: CodexArtifactTemplate,
-): string {
+): string | null {
   const prompt = codexArtifactTemplateUsePrompt(template);
   const trimmedDraft = draft.trimEnd();
   const promptStart = trimmedDraft.length - prompt.length;
@@ -126,10 +127,31 @@ export function appendCodexArtifactTemplateUsePrompt(
     trimmedDraft.slice(promptStart) === prompt &&
     (promptStart === 0 || /\s/.test(trimmedDraft[promptStart - 1] ?? ""));
 
-  if (alreadyEndsWithPrompt) {
-    return draft;
-  }
+  return alreadyEndsWithPrompt ? null : prompt;
+}
 
-  const needsLeadingSpace = draft.length > 0 && !/\s$/.test(draft);
-  return `${draft}${needsLeadingSpace ? " " : ""}${prompt}`;
+export const CODEX_ARTIFACT_TEMPLATE_HAST_PROPERTIES = [
+  "dataCodexArtifactTemplate",
+  "dataArtifactKind",
+  "dataDisplayName",
+  "dataGalleryKind",
+  "dataSkillDirectory",
+  "dataSkillName",
+] as const;
+
+export function artifactTemplateFromHastProperties(
+  properties: Readonly<Record<string, unknown>> | null | undefined,
+): CodexArtifactTemplate | null {
+  if (properties?.dataCodexArtifactTemplate !== "true") return null;
+  const stringProperty = (name: string) => {
+    const value = properties[name];
+    return typeof value === "string" ? value : undefined;
+  };
+  return resolveCodexArtifactTemplate({
+    artifact_kind: stringProperty("dataArtifactKind"),
+    display_name: stringProperty("dataDisplayName"),
+    gallery_kind: stringProperty("dataGalleryKind"),
+    skill_directory: stringProperty("dataSkillDirectory"),
+    skill_name: stringProperty("dataSkillName"),
+  });
 }

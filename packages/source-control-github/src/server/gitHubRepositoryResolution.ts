@@ -121,6 +121,17 @@ export function parseGitHubRepositorySelector(
       return null;
     }
   }
+  const scp = /^[^-@/\\:\s][^/\\:\s]*@([^@:/\s]+):(.+)$/.exec(trimmed);
+  if (scp !== null) {
+    const sshHost = scp[1]!.toLowerCase();
+    // Hostname characters plus `_`, which SSH aliases such as `github.com-work_user` use.
+    if (!/^[a-z0-9._-]+$/.test(sshHost)) return null;
+    // A GitHub Enterprise host can't be recognised by name; trust it when it is the configured one.
+    const host =
+      gitHubApiHostForRemote(trimmed) ?? (sshHost === defaultHost.toLowerCase() ? sshHost : null);
+    const [owner, name, ...rest] = withoutGitSuffix(scp[2]!).split("/").filter(Boolean);
+    return host !== null && owner && name && rest.length === 0 ? { host, owner, name } : null;
+  }
   const parts = withoutGitSuffix(trimmed).split("/").filter(Boolean);
   if (parts.length === 2) return { host: defaultHost, owner: parts[0]!, name: parts[1]! };
   const host = parts[0]?.toLowerCase();
@@ -166,7 +177,9 @@ function apiHostForSshAlias(host: string): string | null | undefined {
 export function gitHubApiHostForRemote(remoteUrl: string): string | null {
   const remote = parseGitRemoteHost(remoteUrl);
   if (remote === null) return null;
-  const host = new URL(`https://${remote.host}`).host.toLowerCase();
+  const parsed = URL.parse(`https://${remote.host}`);
+  if (parsed === null) return null;
+  const host = parsed.host.toLowerCase();
   if (isSshRemoteUrl(remoteUrl)) {
     const aliased = apiHostForSshAlias(host);
     if (aliased !== undefined) return aliased;
