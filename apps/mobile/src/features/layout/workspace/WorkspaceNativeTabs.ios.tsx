@@ -5,6 +5,7 @@ import {
   useEnabledNavigationTabs,
 } from "./navigation-tabs";
 import {
+  use,
   useEffect,
   useLayoutEffect,
   useMemo,
@@ -26,6 +27,7 @@ import {
   workspaceUsesColumns,
 } from "./workspace-tabs-state";
 import {
+  NativeWorkspaceModeContext,
   NativeWorkspaceTabActivityContext,
   WorkspaceColumnMetricsContext,
   WorkspaceSlotOptionsContext,
@@ -178,6 +180,8 @@ export function WorkspaceNativeTabs(props: {
     layout.usesSplitView &&
     workspaceUsesColumns(workspace.state.selectedTab, workspace.settingsOpen) &&
     !panes.primarySidebarVisible;
+  // Before iOS 26 this navigator fills only the content pane, beside a sidebar with its own tabs.
+  const besideSidebar = !use(NativeWorkspaceModeContext) && panes.primarySidebarVisible;
   const { colors } = useControlTheme();
   const selectedTab = workspace.state.selectedTab;
   const selectedSlot = workspace.settingsOpen ? -1 : primaryTabs.indexOf(selectedTab);
@@ -294,6 +298,7 @@ export function WorkspaceNativeTabs(props: {
           !workspaceUsesColumns(selectedTab, workspace.settingsOpen))) &&
       !props.hidden &&
       !props.tabsInSidebarColumn &&
+      !besideSidebar &&
       !hiddenWithSidebar ? (
         <WorkspaceTabDock placement="window" />
       ) : null}
